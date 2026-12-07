@@ -56,7 +56,8 @@ The font file is unmodified. English text uses Segoe UI, which ships with Window
 
 ## Notification sounds
 
-`assets/sounds/layout.wav` (wrong keyboard layout), `assets/sounds/typo.wav` (spelling), and
+`assets/sounds/layout.wav` (wrong keyboard layout), `assets/sounds/auto-fix.wav` (layout converted
+or typo corrected automatically), `assets/sounds/typo.wav` (spelling), and
 `assets/sounds/password-layout.wav` (password and number fields) are embedded in the app, unmodified, as supplied by the project owner (TODO: record their source and
 license before release).
 

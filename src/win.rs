@@ -18,7 +18,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_MEMORY, SND_NODEFAULT};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -30,11 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use windows::Win32::System::Threading::CreateMutexW;
 
+use crate::acceptkeys;
 use crate::detect::{self, Confidence, Lang};
 use crate::fields;
 use crate::mapping;
 use crate::panel;
-use crate::settings::{self, FieldAction};
+use crate::settings::{self, AcceptKey, FieldAction, SoundChoice, SoundKind};
+use crate::sounds;
 use crate::spell::{self, Suggestion};
 use crate::suggest;
 use crate::theme;
@@ -49,15 +51,16 @@ use crate::words;
 const SWITCH_LAYOUT: bool = true;
 /// Pause/Break: accept the hint, or convert the last word manually.
 const HOTKEY_VK: u32 = 0x13;
-/// Tapping Right Ctrl on its own does the same as Pause (laptops have no Pause key).
-const RCTRL_TAP: bool = true;
-/// Tab accepts the hint, but only while the bubble is showing.
-const TAB_ACCEPTS: bool = true;
+/// Maximum duration for a standalone modifier tap (e.g. Right Ctrl) to count.
+const MODIFIER_TAP_MAX: Duration = Duration::from_millis(400);
 /// Check an unfinished word after this pause (search boxes have no Space).
 const IDLE_MS: u32 = 1100;
 const BUBBLE_MS: u32 = 5000;
 /// How long after an auto-fix Pause, Right Ctrl or Ctrl+Z still counts as undoing it.
 const UNDO_WINDOW: Duration = Duration::from_secs(20);
+/// "Auto-correct when sure" applies the top typo suggestion only above this
+/// confidence (the percentage shown in the suggestion list).
+const AUTO_CORRECT_CONFIDENCE: f32 = 0.95;
 
 const VK_TAB_CODE: u32 = 0x09;
 const VK_RCTRL_CODE: u32 = 0xA3;
@@ -78,6 +81,7 @@ const WM_APP_UNDO: u32 = WM_APP + 12; // Ctrl+Z right after an auto-fix
 const TIMER_IDLE: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_SPELL: usize = 3;
+const TIMER_TRAY: usize = 4;
 
 // --------------------------------------------------------------------- state ---
 struct Key {
@@ -144,6 +148,14 @@ struct AutoFix {
     /// The layout the text was typed in.
     typed: Lang,
     candidate: Option<Candidate>,
+    /// Set for a typo fix rather than a layout conversion.
+    spelling: Option<SpellUndo>,
+}
+
+/// How to put back the word a typo fix replaced: `run[start..end]` is the fix.
+struct SpellUndo {
+    end: usize,
+    word: String,
 }
 
 /// A finished word being spell-checked: `run[start..end]` reads `word`.
@@ -177,9 +189,14 @@ struct State {
     /// Increases whenever `run` is cleared or shifted, so indices into it
     /// carried by posted messages can be checked.
     generation: usize,
-    rctrl_down: bool,
-    /// Right Ctrl is down and nothing else happened since it was pressed.
-    rctrl_alone: bool,
+    accept_keys: Vec<AcceptKey>,
+    accept_keys_ver: u64,
+    /// Modifier VK currently held, to ignore key auto-repeat.
+    tap_down: Option<u32>,
+    /// Standalone modifier press waiting for release with no other activity.
+    tap_mod: Option<(u32, Instant)>,
+    /// Virtual keys swallowed on key-down whose matching key-up must also be swallowed.
+    swallowed_vks: Vec<u32>,
     /// Layout we just switched to; the target app may not have applied it yet.
     pending: Option<(Lang, HWND, Instant)>,
     bubble: Option<Bubble>,
@@ -187,7 +204,8 @@ struct State {
     last_fix: Option<(Lang, Instant)>,
     /// The focused control, to notice focus moving inside a window.
     control: isize,
-    /// Keys of the current word went unrecorded: leave it alone until Space.
+    /// The start of the current word wasn't seen (keys went unrecorded, or the
+    /// caret may have moved into existing text): leave it alone until Space.
     skip_word: bool,
     /// The suggestion list, while it is showing.
     spell: Option<SpellChoice>,
@@ -207,12 +225,14 @@ struct State {
 enum Action {
     None,
     Show { text: String, target: Lang, start: usize, candidate: Option<Candidate> },
-    Convert { backspaces: usize, text: String, switch_to: Option<(HKL, HWND)> },
+    Convert { backspaces: usize, text: String, switch_to: Option<(HKL, HWND)>, auto: bool },
     ShowSpell { items: Vec<Suggestion>, rtl: bool },
     SelectSpell(usize),
     HideSpell,
-    /// Apply a spelling fix: no layout switch.
-    Replace { backspaces: usize, text: String },
+    /// Apply a spelling fix: no layout switch. `auto` = made without asking.
+    Replace { backspaces: usize, text: String, auto: bool },
+    /// Add the flagged word to the user's custom dictionary.
+    AddWord { lang: Lang, word: String },
 }
 
 thread_local! {
@@ -225,6 +245,7 @@ thread_local! {
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Sent by the installer to close a running copy before updating or removing it.
     static EXIT_REQUEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TRAY_RETRIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -309,6 +330,23 @@ fn key_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0 }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Modifiers {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+}
+
+fn current_modifiers() -> Modifiers {
+    Modifiers {
+        ctrl: key_down(VK_CONTROL),
+        alt: key_down(VK_MENU),
+        shift: key_down(VK_SHIFT),
+        win: key_down(VK_LWIN) || key_down(VK_RWIN),
+    }
+}
+
 fn send_unicode(text: &str, backspaces: usize) {
     let key = |vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -317,6 +355,20 @@ fn send_unicode(text: &str, backspaces: usize) {
         },
     };
     let mut inputs = Vec::new();
+    let held_mods: Vec<VIRTUAL_KEY> = [
+        VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
+    ]
+    .into_iter()
+    .filter(|&vk| key_down(vk))
+    .collect();
+    if held_mods.iter().any(|&vk| vk == VK_LMENU || vk == VK_RMENU) {
+        // An unassigned key prevents releasing Alt from activating menu bars.
+        inputs.push(key(VIRTUAL_KEY(0xE8), 0, KEYBD_EVENT_FLAGS(0)));
+        inputs.push(key(VIRTUAL_KEY(0xE8), 0, KEYEVENTF_KEYUP));
+    }
+    for vk in held_mods {
+        inputs.push(key(vk, 0, KEYEVENTF_KEYUP));
+    }
     for _ in 0..backspaces {
         inputs.push(key(VK_BACK, 0, KEYBD_EVENT_FLAGS(0)));
         inputs.push(key(VK_BACK, 0, KEYEVENTF_KEYUP));
@@ -455,8 +507,16 @@ fn with_leading_punct(run: &[Key], mut start: usize) -> usize {
 
 // --------------------------------------------------------------------- hooks ---
 impl State {
+    /// Starts over at a known word start, such as a new line after Enter.
     fn reset(&mut self) {
         self.skip_word = false;
+        self.forget_text();
+    }
+
+    /// Starts over with the caret somewhere TypeFlow can't see: it may be in
+    /// the middle of a word, so the next word is not judged or corrected.
+    fn lose_place(&mut self) {
+        self.skip_word = true;
         self.forget_text();
     }
 
@@ -481,8 +541,37 @@ impl State {
         }
     }
 
+    fn sync_accept_keys(&mut self) {
+        let ver = tray::accept_keys_version();
+        if self.accept_keys_ver != ver {
+            self.accept_keys = tray::accept_keys();
+            self.accept_keys_ver = ver;
+        }
+    }
+
+    fn mark_swallowed(&mut self, vk: u32) {
+        if !self.swallowed_vks.contains(&vk) {
+            self.swallowed_vks.push(vk);
+        }
+    }
+
+    fn matches_accept_key(&self, vk: u32, mods: Modifiers) -> bool {
+        self.accept_keys.iter().any(|k| {
+            !k.is_modifier_tap()
+                && k.vk == vk
+                && k.ctrl == mods.ctrl
+                && k.alt == mods.alt
+                && k.shift == mods.shift
+                && k.win == mods.win
+        })
+    }
+
     /// Returns true to swallow the key.
     fn on_key(&mut self, vk: u32, scan: u32) -> bool {
+        self.on_key_with_mods(vk, scan, current_modifiers())
+    }
+
+    fn on_key_with_mods(&mut self, vk: u32, scan: u32, mods: Modifiers) -> bool {
         // The gate: nothing past it runs for a key unless the field is confirmed safe.
         let (hwnd, tid) = foreground();
         let control = fields::focused_control(tid);
@@ -490,49 +579,67 @@ impl State {
             self.foreground = hwnd;
             self.control = control;
             // the watcher has usually confirmed the new control by now
-            if !fields::is_safe_for(control) {
+            if !fields::is_safe_for(hwnd.0 as isize, control) {
                 fields::poke();
             }
-            self.reset();
+            self.lose_place();
         }
-        if panel::is_panel(hwnd) || words::owns(hwnd) {
-            self.rctrl_alone = false;
+        if panel::is_panel(hwnd) || words::owns(hwnd) || sounds::owns(hwnd) || acceptkeys::owns(hwnd) {
+            self.tap_mod = None;
             return false; // keys in TypeFlow's own windows are not typing
         }
-        if !fields::is_safe_for(control) {
-            self.rctrl_alone = false;
+        if !fields::is_safe_for(hwnd.0 as isize, control) {
+            self.tap_mod = None;
             self.drop_key();
             return false;
         }
 
-        if vk == VK_RCTRL_CODE {
-            if !self.rctrl_down {
-                self.rctrl_down = true; // ignore auto-repeat
-                self.rctrl_alone = true;
+        self.sync_accept_keys();
+        if AcceptKey::is_modifier_vk(vk) {
+            if self.tap_down != Some(vk) {
+                let other = self.tap_down.is_some()
+                    || match vk {
+                        0xA2 | 0xA3 => mods.alt || mods.shift || mods.win,
+                        0xA4 | 0xA5 => mods.ctrl || mods.shift || mods.win,
+                        0xA0 | 0xA1 => mods.ctrl || mods.alt || mods.win,
+                        _ => true,
+                    };
+                let is_configured = self.accept_keys.iter().any(|k| k.is_modifier_tap() && k.vk == vk);
+                self.tap_down = Some(vk);
+                self.tap_mod = if !other && is_configured {
+                    Some((vk, Instant::now()))
+                } else {
+                    None
+                };
             }
             return false;
         }
-        self.rctrl_alone = false;
-        if vk == HOTKEY_VK && tray::get(&tray::ENABLED) {
+        self.tap_mod = None;
+        if self.bubble.is_some() && tray::get(&tray::ENABLED) && self.matches_accept_key(vk, mods) {
+            self.mark_swallowed(vk);
             post(self.window, WM_APP_HOTKEY, 0, 0);
             return true;
         }
-        let shortcut = key_down(VK_CONTROL) || key_down(VK_MENU) || key_down(VK_LWIN) || key_down(VK_RWIN);
-        if TAB_ACCEPTS && vk == VK_TAB_CODE && self.bubble.is_some() && !shortcut {
+        if self.spell.is_some() && self.matches_accept_key(vk, mods) {
+            self.mark_swallowed(vk);
+            post(self.window, WM_APP_SPELL_ACCEPT, 0, 0);
+            return true;
+        }
+        if vk == HOTKEY_VK && (tray::get(&tray::ENABLED) || self.spell_fix_pending()) {
+            self.mark_swallowed(vk);
             post(self.window, WM_APP_HOTKEY, 0, 0);
             return true;
         }
+        let shortcut = mods.ctrl || mods.alt || mods.win;
         // the suggestion list: a layout hint always comes first (above)
         if self.spell.is_some() && !shortcut {
-            if vk == VK_TAB_CODE {
-                post(self.window, WM_APP_SPELL_ACCEPT, 0, 0);
-                return true;
-            }
-            if (vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32) && !key_down(VK_SHIFT) {
+            if (vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32) && !mods.shift {
+                self.mark_swallowed(vk);
                 post(self.window, WM_APP_SPELL_MOVE, (vk == VK_UP.0 as u32) as usize, 0);
                 return true;
             }
-            if vk == 0x20 && !key_down(VK_SHIFT) && self.spell.as_ref().is_some_and(|c| c.navigated) {
+            if vk == 0x20 && !mods.shift && self.spell.as_ref().is_some_and(|c| c.navigated) {
+                self.mark_swallowed(vk);
                 post(self.window, WM_APP_SPELL_ACCEPT, 1, 0);
                 return true;
             }
@@ -545,7 +652,7 @@ impl State {
             c.navigated = false;
         }
         if shortcut {
-            if vk == 0x5A && key_down(VK_CONTROL) && !key_down(VK_SHIFT) && !key_down(VK_MENU) {
+            if vk == 0x5A && mods.ctrl && !mods.shift && !mods.alt {
                 // no file access in the hook: the window procedure finishes this
                 if let Some(fix) = self.fresh_auto_fix() {
                     self.undone = Some(fix);
@@ -554,7 +661,7 @@ impl State {
             } else {
                 fields::poke(); // any other shortcut can move focus
             }
-            self.reset(); // shortcuts (Ctrl+V, Alt+Tab...) make our copy of the text unreliable
+            self.lose_place(); // shortcuts (Ctrl+V, Alt+Tab...) make our copy of the text unreliable
             return false;
         }
 
@@ -578,7 +685,8 @@ impl State {
         }
         // part of this word went unrecorded, so it can't be judged or retyped
         if self.skip_word {
-            if vk == 0x20 {
+            // Shift+Space can be a Persian half-space, which joins a word
+            if vk == 0x20 && !mods.shift {
                 self.skip_word = false;
                 return false;
             }
@@ -589,7 +697,10 @@ impl State {
 
         match vk {
             0x08 /* Backspace */ => {
-                self.run.pop();
+                if self.run.pop().is_none() {
+                    // deleting into text that was there before: the caret may be mid-word
+                    self.skip_word = true;
+                }
                 self.spell_barrier = self.spell_barrier.min(self.run.len());
                 self.seq += 1;
                 return false;
@@ -616,7 +727,11 @@ impl State {
             if vk == VK_TAB_CODE || vk == VK_RETURN.0 as u32 {
                 fields::poke(); // these often move focus to the next field
             }
-            self.reset(); // arrows, Enter, Tab, Home, or a third layout
+            if vk == VK_RETURN.0 as u32 {
+                self.reset(); // a new line starts a new word
+            } else {
+                self.lose_place(); // arrows, Tab, Home, Delete, or a third layout
+            }
             return false;
         };
 
@@ -634,7 +749,7 @@ impl State {
             fa = mapping::en_to_fa(&en);
         }
         if en.is_empty() || fa.is_empty() {
-            self.reset();
+            self.lose_place();
             return false;
         }
         let is_sep = {
@@ -659,14 +774,26 @@ impl State {
         false
     }
 
-    fn on_key_up(&mut self, vk: u32) {
-        if vk == VK_RCTRL_CODE {
-            if RCTRL_TAP && self.rctrl_alone && tray::get(&tray::ENABLED) && fields::is_safe() {
-                post(self.window, WM_APP_HOTKEY, 0, 0);
-            }
-            self.rctrl_down = false;
-            self.rctrl_alone = false;
+    fn on_key_up(&mut self, vk: u32) -> bool {
+        if let Some(pos) = self.swallowed_vks.iter().position(|&k| k == vk) {
+            self.swallowed_vks.swap_remove(pos);
+            return true;
         }
+        if self.tap_down == Some(vk) {
+            self.tap_down = None;
+        }
+        if let Some((tap_vk, at)) = self.tap_mod.take() {
+            if tap_vk == vk && at.elapsed() <= MODIFIER_TAP_MAX && fields::is_safe() {
+                if self.bubble.is_some() && tray::get(&tray::ENABLED) {
+                    post(self.window, WM_APP_HOTKEY, 0, 0);
+                } else if self.spell.is_some() {
+                    post(self.window, WM_APP_SPELL_ACCEPT, 0, 0);
+                } else if vk == VK_RCTRL_CODE && (tray::get(&tray::ENABLED) || self.spell_fix_pending()) {
+                    post(self.window, WM_APP_HOTKEY, 0, 0);
+                }
+            }
+        }
+        false
     }
 
     /// `pt` is on the hint or the suggestion list. They never take focus.
@@ -676,9 +803,9 @@ impl State {
     }
 
     fn on_click(&mut self, pt: POINT) {
-        self.rctrl_alone = false; // Ctrl+click is not a tap
+        self.tap_mod = None; // Ctrl+click is not a tap
         if !self.on_own_popup(pt) {
-            self.reset();
+            self.lose_place(); // the caret may now be inside a word
         }
     }
 
@@ -757,7 +884,7 @@ impl State {
         });
 
         if tray::get(&tray::AUTO_FIX) && verdict.confidence == Confidence::Sure {
-            let action = self.convert_from(start, target);
+            let action = self.convert_from(start, target, true);
             self.auto_fix = Some(AutoFix {
                 start,
                 seq: self.seq,
@@ -765,6 +892,7 @@ impl State {
                 at: Instant::now(),
                 typed,
                 candidate,
+                spelling: None,
             });
             return action;
         }
@@ -789,7 +917,7 @@ impl State {
 
     /// Retype everything from `run[start..]` so keys typed in the wrong layout
     /// become `target` (keys already in `target` stay as they are).
-    fn convert_from(&mut self, start: usize, target: Lang) -> Action {
+    fn convert_from(&mut self, start: usize, target: Lang, auto: bool) -> Action {
         if start >= self.run.len() {
             return Action::None;
         }
@@ -804,7 +932,7 @@ impl State {
         self.bubble = None;
 
         let switch_to = self.layout_switch(target);
-        Action::Convert { backspaces, text, switch_to }
+        Action::Convert { backspaces, text, switch_to, auto }
     }
 
     /// The layout to switch to, remembered as pending until the app applies it.
@@ -827,11 +955,15 @@ impl State {
             if let Some(c) = &b.candidate {
                 userwords::accepted(c.lang, &c.word);
             }
-            return (self.convert_from(start, target), None);
+            return (self.convert_from(start, target, false), None);
         }
         if let Some(fix) = self.fresh_auto_fix() {
+            if let Some(undo) = &fix.spelling {
+                let action = self.replace_word(fix.start, undo.end, fix.typed, &undo.word, false);
+                return (action.unwrap_or(Action::None), fix.candidate);
+            }
             self.last_fix = None;
-            let action = self.convert_from(fix.start, fix.typed);
+            let action = self.convert_from(fix.start, fix.typed, false);
             for k in &mut self.run[fix.start..] {
                 k.kept = true;
             }
@@ -842,13 +974,23 @@ impl State {
             return (Action::None, None);
         }
         let target = self.run[start].lang.other();
-        (self.convert_from(with_leading_punct(&self.run, start), target), None)
+        (self.convert_from(with_leading_punct(&self.run, start), target, false), None)
     }
 
     /// The last auto-fix, if nothing has been typed since and it's recent.
     fn fresh_auto_fix(&mut self) -> Option<AutoFix> {
         let fix = self.auto_fix.take()?;
-        (fix.seq == self.seq && fix.generation == self.generation && fix.at.elapsed() < UNDO_WINDOW).then_some(fix)
+        self.is_fresh(&fix).then_some(fix)
+    }
+
+    fn is_fresh(&self, fix: &AutoFix) -> bool {
+        fix.seq == self.seq && fix.generation == self.generation && fix.at.elapsed() < UNDO_WINDOW
+    }
+
+    /// An automatic typo fix can still be undone with Pause or Right Ctrl,
+    /// even with layout hints off.
+    fn spell_fix_pending(&self) -> bool {
+        self.auto_fix.as_ref().is_some_and(|f| f.spelling.is_some() && self.is_fresh(f))
     }
 
     /// The word of a hint that is going away unused. With `typed_on` it only
@@ -956,7 +1098,8 @@ impl State {
         if !spell_enabled(target.lang) || userwords::contains(target.lang, &detect::lookup_key(target.lang, &target.word)) {
             return;
         }
-        let Some(service) = &self.spell_service else { return };
+        let window = self.window;
+        let service = self.spell_service.get_or_insert_with(|| spell::Service::start(window, WM_APP_SPELL));
         self.spell_next += 1;
         service.check(self.spell_next, target.lang, target.word.clone(), other);
         self.spell_pending = Some((self.spell_next, target));
@@ -974,25 +1117,59 @@ impl State {
                 continue; // a newer word has been typed since
             }
             let Some((_, target)) = self.spell_pending.take() else { continue };
-            if reply.suggestions.is_empty()
-                || self.bubble.is_some()
-                || !fields::is_safe()
-                || !spell_enabled(target.lang)
-                || !self.is_current(&target)
-            {
+            if !spell_enabled(target.lang) {
                 continue;
             }
-            let rtl = target.lang == Lang::Fa;
-            let items = reply.suggestions;
-            self.spell = Some(SpellChoice { target, items: items.clone(), selected: 0, rect: RECT::default(), navigated: false });
-            action = Action::ShowSpell { items, rtl };
+            let reply_action = self.spell_result(target, reply.suggestions, tray::get(&tray::AUTOCORRECT_AUTO));
+            if !matches!(reply_action, Action::None) {
+                action = reply_action;
+            }
         }
         action
     }
 
+    /// What to do with the suggestions for `target`: nothing, show the list,
+    /// or, with `auto` on and a top suggestion over 95%, fix it right away.
+    fn spell_result(&mut self, target: SpellTarget, items: Vec<Suggestion>, auto: bool) -> Action {
+        if items.is_empty() || self.bubble.is_some() || !fields::is_safe() || !self.is_current(&target) {
+            return Action::None;
+        }
+        if auto && items[0].confidence > AUTO_CORRECT_CONFIDENCE && self.nothing_typed_after(&target) {
+            let (start, lang, typed) = (target.start, target.lang, target.word.clone());
+            let fixed = items[0].word.clone();
+            let Some(Action::Replace { backspaces, text, .. }) = self.replace_word(start, target.end, lang, &fixed, false)
+            else {
+                return Action::None;
+            };
+            // Pause, a Right Ctrl tap or Ctrl+Z right after it undoes it, like an auto-fix
+            let end = start + fixed.chars().count();
+            self.auto_fix = Some(AutoFix {
+                start,
+                seq: self.seq,
+                generation: self.generation,
+                at: Instant::now(),
+                typed: lang,
+                candidate: Some(Candidate { start, end, generation: self.generation, lang, word: typed.clone() }),
+                spelling: Some(SpellUndo { end, word: typed }),
+            });
+            return Action::Replace { backspaces, text, auto: true };
+        }
+        let rtl = target.lang == Lang::Fa;
+        self.spell = Some(SpellChoice { target, items: items.clone(), selected: 0, rect: RECT::default(), navigated: false });
+        Action::ShowSpell { items, rtl }
+    }
+
+    /// Only the separators that finished the word follow it, so retyping it
+    /// can't race with more typing.
+    fn nothing_typed_after(&self, t: &SpellTarget) -> bool {
+        let tail = &self.run[t.end..];
+        tail.last().is_some_and(Key::is_space) && tail.iter().filter(|k| k.is_space()).count() == 1
+    }
+
     fn move_spell(&mut self, up: bool) -> Action {
         let Some(c) = &mut self.spell else { return Action::None };
-        let n = c.items.len();
+        // Extra final row is "Add to dictionary".
+        let n = c.items.len() + 1;
         c.selected = if up { (c.selected + n - 1) % n } else { (c.selected + 1) % n };
         c.navigated = true;
         Action::SelectSpell(c.selected)
@@ -1000,7 +1177,7 @@ impl State {
 
     fn hover_spell(&mut self, row: usize) -> Action {
         match &mut self.spell {
-            Some(c) if row < c.items.len() => {
+            Some(c) if row <= c.items.len() => {
                 c.selected = row;
                 Action::SelectSpell(row)
             }
@@ -1009,31 +1186,44 @@ impl State {
     }
 
     /// Replaces the word with the selected suggestion and retypes whatever
-    /// was typed after it. With `add_space`, the text ends in exactly one
-    /// space: the one that finished the word counts.
+    /// was typed after it, or adds the typed word to the dictionary when the
+    /// bottom action row is selected. With `add_space`, replacement text ends
+    /// in exactly one space: the one that finished the word counts.
     fn accept_spell(&mut self, add_space: bool) -> Action {
         let Some(choice) = self.spell.take() else { return Action::None };
         let t = &choice.target;
-        if !self.is_current(t) || self.spell_barrier > t.end {
+        if !self.is_current(t) {
             return Action::HideSpell;
         }
-        let tail = &self.run[t.end..];
+        if choice.selected == choice.items.len() {
+            return Action::AddWord { lang: t.lang, word: t.word.clone() };
+        }
+        let replacement = &choice.items[choice.selected].word;
+        self.replace_word(t.start, t.end, t.lang, replacement, add_space).unwrap_or(Action::HideSpell)
+    }
+
+    /// Replaces `run[start..end]` with `replacement` and retypes whatever was
+    /// typed after it. `None` if the text after it can't be retyped exactly.
+    fn replace_word(&mut self, start: usize, end: usize, lang: Lang, replacement: &str, add_space: bool) -> Option<Action> {
+        if self.spell_barrier > end || end > self.run.len() {
+            return None;
+        }
+        let tail = &self.run[end..];
         if tail.iter().any(|k| k.text(k.lang).chars().count() != 1) {
-            return Action::HideSpell;
+            return None;
         }
         let tail_text: String = tail.iter().map(|k| k.text(k.lang)).collect();
-        let replacement = &choice.items[choice.selected].word;
-        let backspaces = self.run.len() - t.start;
-        let keys: Vec<Key> = replacement.chars().map(|c| spelled_key(c, t.lang)).collect();
+        let backspaces = self.run.len() - start;
+        let keys: Vec<Key> = replacement.chars().map(|c| spelled_key(c, lang)).collect();
         let mut text = format!("{replacement}{tail_text}");
-        self.run.splice(t.start..t.end, keys);
+        self.run.splice(start..end, keys);
         if add_space && !tail_text.ends_with(' ') {
             text.push(' ');
-            self.run.push(Key::new(" ".into(), " ".into(), t.lang));
+            self.run.push(Key::new(" ".into(), " ".into(), lang));
         }
         self.generation += 1; // indices after the word have moved
         self.seq += 1;
-        Action::Replace { backspaces, text }
+        Some(Action::Replace { backspaces, text, auto: false })
     }
 }
 
@@ -1088,7 +1278,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     return LRESULT(1);
                 }
             } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                with_state(|s| s.on_key_up(k.vkCode));
+                if with_state(|s| s.on_key_up(k.vkCode)) == Some(true) {
+                    return LRESULT(1);
+                }
             }
         }
     }
@@ -1103,10 +1295,12 @@ fn on_field_entered() {
         return;
     }
     let (window, thread) = foreground();
-    if panel::is_panel(window) || words::owns(window) || lang_of(unsafe { GetKeyboardLayout(layout_thread(thread)) }) == Some(Lang::En) {
+    if panel::is_panel(window) || words::owns(window) || sounds::owns(window) || acceptkeys::owns(window)
+        || lang_of(unsafe { GetKeyboardLayout(layout_thread(thread)) }) == Some(Lang::En)
+    {
         return;
     }
-    play_now(FIELD_WAV);
+    play_sound(SoundKind::Field);
     if action != FieldAction::English {
         return;
     }
@@ -1135,9 +1329,13 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             fields::poke(); // a click may have moved focus
         }
     }
-    if code == HC_ACTION as i32 && tray::active() && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
-        let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        with_state(|s| s.on_click(m.pt));
+    if code == HC_ACTION as i32 && tray::active() {
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
+            let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            with_state(|s| s.on_click(m.pt));
+        } else if msg == WM_MOUSEWHEEL {
+            with_state(|s| s.tap_mod = None);
+        }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
@@ -1159,13 +1357,17 @@ const FONT_FILES: [&[u8]; 1] = [include_bytes!("../assets/fonts/Vazirmatn-RD-Lig
 const FA_FONT: PCWSTR = w!("Vazirmatn RD Light");
 const EN_FONT: PCWSTR = w!("Segoe UI");
 
+static FONTS_LOADED: std::sync::Once = std::sync::Once::new();
+
 pub(crate) fn load_fonts() {
-    for data in FONT_FILES {
-        let mut count = 0u32;
-        unsafe {
-            AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &mut count);
+    FONTS_LOADED.call_once(|| {
+        for data in FONT_FILES {
+            let mut count = 0u32;
+            unsafe {
+                AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &mut count);
+            }
         }
-    }
+    });
 }
 
 struct Fonts {
@@ -1187,22 +1389,45 @@ impl Fonts {
 
 /// Played when the keyboard layout looks wrong (see THIRD_PARTY_LICENSES.md).
 static LAYOUT_WAV: &[u8] = include_bytes!("../assets/sounds/layout.wav");
+/// Played when the wrong keyboard layout is converted automatically, and when
+/// a typo is corrected automatically.
+static AUTO_FIX_WAV: &[u8] = include_bytes!("../assets/sounds/auto-fix.wav");
 /// Played when the suggestion list opens for a typo.
 static TYPO_WAV: &[u8] = include_bytes!("../assets/sounds/typo.wav");
-
 /// Played when a password or number field opens with a non-English keyboard.
-/// It has its own setting, so the Sound switch doesn't apply to it.
 static FIELD_WAV: &[u8] = include_bytes!("../assets/sounds/password-layout.wav");
 
-/// Plays a sound unless Sound is off.
-fn play(sound: &'static [u8]) {
-    if tray::get(&tray::DING) {
-        play_now(sound);
+fn builtin_wav(kind: SoundKind) -> &'static [u8] {
+    match kind {
+        SoundKind::Layout => LAYOUT_WAV,
+        SoundKind::AutoFix => AUTO_FIX_WAV,
+        SoundKind::Typo => TYPO_WAV,
+        // the same chime as converting the layout automatically
+        SoundKind::AutoCorrect => AUTO_FIX_WAV,
+        SoundKind::Field => FIELD_WAV,
+    }
+}
+
+/// Plays the configured sound for `kind`: silent, built-in WAV, or custom file
+/// (falling back to the built-in WAV if a custom file is missing or unreadable).
+pub(crate) fn play_sound(kind: SoundKind) {
+    match tray::sound(kind) {
+        SoundChoice::None => {}
+        SoundChoice::Default => play_bytes(builtin_wav(kind)),
+        SoundChoice::Custom(path) => {
+            let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let ok = unsafe {
+                PlaySoundW(PCWSTR(wide.as_ptr()), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT).as_bool()
+            };
+            if !ok {
+                play_bytes(builtin_wav(kind));
+            }
+        }
     }
 }
 
 /// The data must outlive the playback.
-fn play_now(sound: &'static [u8]) {
+fn play_bytes(sound: &'static [u8]) {
     unsafe {
         let _ = PlaySoundW(PCWSTR(sound.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }
@@ -1212,6 +1437,7 @@ fn with_fonts<R>(f: impl FnOnce(&Fonts) -> R) -> R {
     FONTS.with(|cell| {
         let mut slot = cell.borrow_mut();
         let fonts = slot.get_or_insert_with(|| unsafe {
+            load_fonts();
             let dpi = GetDpiForSystem() as i32;
             // ClearType: the bubble is solid, so sub-pixel text is fine
             let make = |px: i32, face: PCWSTR| {
@@ -1264,7 +1490,7 @@ fn show_bubble(window: HWND, text: &str, target: Lang, start: usize, candidate: 
         let rtl_text = target == Lang::En;
         let (x, y) = place_bubble(caret, width, height, work_area(caret), rtl_text);
         if existing.is_none() {
-            play(LAYOUT_WAV);
+            play_sound(SoundKind::Layout);
         }
         // corners are rounded by DWM (theme::apply), not a window region,
         // which would clip the glass
@@ -1362,7 +1588,7 @@ fn perform(window: HWND, action: Action) {
     // focus may have moved since this was decided: never show or retype text then
     let uses_text = matches!(
         action,
-        Action::Show { .. } | Action::Convert { .. } | Action::ShowSpell { .. } | Action::Replace { .. }
+        Action::Show { .. } | Action::Convert { .. } | Action::ShowSpell { .. } | Action::Replace { .. } | Action::AddWord { .. }
     );
     if uses_text && !fields::is_safe() {
         wipe_text(window);
@@ -1374,7 +1600,7 @@ fn perform(window: HWND, action: Action) {
             hide_spell(window); // one popup at a time, and layout comes first
             show_bubble(window, &text, target, start, candidate);
         }
-        Action::Convert { backspaces, text, switch_to } => {
+        Action::Convert { backspaces, text, switch_to, auto } => {
             hide_spell(window);
             hide_bubble(window);
             send_unicode(&text, backspaces);
@@ -1382,6 +1608,9 @@ fn perform(window: HWND, action: Action) {
                 unsafe {
                     let _ = PostMessageW(target_window, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl.0 as isize));
                 }
+            }
+            if auto {
+                play_sound(SoundKind::AutoFix);
             }
         }
         Action::ShowSpell { items, rtl } => {
@@ -1392,7 +1621,7 @@ fn perform(window: HWND, action: Action) {
                     c.rect = r;
                 }
             });
-            play(TYPO_WAV);
+            play_sound(SoundKind::Typo);
             unsafe { SetTimer(window, TIMER_SPELL, BUBBLE_MS, None) };
         }
         Action::SelectSpell(row) => {
@@ -1400,9 +1629,20 @@ fn perform(window: HWND, action: Action) {
             unsafe { SetTimer(window, TIMER_SPELL, BUBBLE_MS, None) };
         }
         Action::HideSpell => hide_spell(window),
-        Action::Replace { backspaces, text } => {
+        Action::Replace { backspaces, text, auto } => {
             hide_spell(window);
             send_unicode(&text, backspaces);
+            if auto {
+                play_sound(SoundKind::AutoCorrect);
+            }
+        }
+        Action::AddWord { lang, word } => {
+            hide_spell(window);
+            if userwords::add(lang, &word).is_ok() {
+                userwords::save();
+                words::refresh();
+                panel::refresh();
+            }
         }
     }
 }
@@ -1447,6 +1687,21 @@ fn sync_spell() {
     }
 }
 
+/// Lazily starts and warms the spelling engine on first safe typing if enabled.
+fn warm_spell_if_enabled() {
+    if !(tray::get(&tray::AUTOCORRECT_EN) || tray::get(&tray::AUTOCORRECT_FA)) {
+        return;
+    }
+    with_state(|s| {
+        if s.spell_service.is_none() {
+            let window = s.window;
+            let service = spell::Service::start(window, WM_APP_SPELL);
+            service.wake();
+            s.spell_service = Some(service);
+        }
+    });
+}
+
 fn bubble_window() -> Option<HWND> {
     with_state(|s| s.window)
 }
@@ -1471,10 +1726,16 @@ fn tray_command(tray_window: HWND, cmd: usize) {
         tray::CMD_AUTO_FIX => {
             tray::toggle(&tray::AUTO_FIX);
         }
-        tray::CMD_DING => {
-            if tray::toggle(&tray::DING) {
-                play(LAYOUT_WAV); // let the user hear what they turned on
-            }
+        tray::CMD_SOUNDS => {
+            panel::hide();
+            acceptkeys::hide();
+            sounds::show();
+            return;
+        }
+        tray::CMD_ACCEPT_KEYS => {
+            panel::hide();
+            acceptkeys::show();
+            return;
         }
         tray::CMD_LEARN => {
             if !tray::toggle(&tray::LEARN_WORDS) {
@@ -1483,6 +1744,7 @@ fn tray_command(tray_window: HWND, cmd: usize) {
         }
         tray::CMD_WORDS => {
             panel::hide();
+            acceptkeys::hide();
             words::show();
             return;
         }
@@ -1495,6 +1757,9 @@ fn tray_command(tray_window: HWND, cmd: usize) {
             tray::toggle(&tray::AUTOCORRECT_FA);
             sync_spell();
         }
+        tray::CMD_AUTOCORRECT_AUTO => {
+            tray::toggle(&tray::AUTOCORRECT_AUTO);
+        }
         tray::CMD_FIELD_ENGLISH => tray::set_field_action(FieldAction::English),
         tray::CMD_FIELD_NOTIFY => tray::set_field_action(FieldAction::Notify),
         tray::CMD_FIELD_DISABLE => tray::set_field_action(FieldAction::Disable),
@@ -1504,7 +1769,9 @@ fn tray_command(tray_window: HWND, cmd: usize) {
         }
         tray::CMD_EXIT => unsafe {
             panel::hide();
+            acceptkeys::hide();
             words::hide();
+            sounds::hide();
             tray::remove(tray_window);
             PostQuitMessage(0);
             return;
@@ -1526,6 +1793,18 @@ fn sync_autostart(on: bool) {
     }
 }
 
+/// Registers the tray icon, retrying briefly if Explorer's notification area
+/// is not ready yet during Windows sign-in.
+unsafe fn add_tray_or_retry(tray_window: HWND) {
+    if tray::add(tray_window) {
+        TRAY_RETRIES.with(|r| r.set(0));
+        let _ = KillTimer(tray_window, TIMER_TRAY);
+    } else {
+        TRAY_RETRIES.with(|r| r.set(15));
+        SetTimer(tray_window, TIMER_TRAY, 1000, None);
+    }
+}
+
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let is_tray_window = TRAY_WINDOW.with(|t| t.get()) == window.0 as isize;
     if is_tray_window {
@@ -1544,12 +1823,24 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             tray_command(window, wparam.0);
             return LRESULT(0);
         }
+        if msg == WM_TIMER && wparam.0 == TIMER_TRAY {
+            let left = TRAY_RETRIES.with(|r| {
+                let v = r.get().saturating_sub(1);
+                r.set(v);
+                v
+            });
+            if tray::add(window) || left == 0 {
+                TRAY_RETRIES.with(|r| r.set(0));
+                let _ = KillTimer(window, TIMER_TRAY);
+            }
+            return LRESULT(0);
+        }
         if msg != 0 && msg == EXIT_REQUEST.with(|t| t.get()) {
             tray_command(window, tray::CMD_EXIT);
             return LRESULT(0);
         }
         if msg != 0 && msg == TASKBAR_CREATED.with(|t| t.get()) {
-            tray::add(window); // Explorer restarted: put the icon back
+            add_tray_or_retry(window); // Explorer restarted: put the icon back
             return LRESULT(0);
         }
         return DefWindowProcW(window, msg, wparam, lparam);
@@ -1561,6 +1852,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             let (end, generation) = (wparam.0, lparam.0 as usize);
             if !fields::is_safe() {
                 wipe_text(window);
+                return LRESULT(0);
+            }
+            if tray::get(&tray::ENABLED) && !detect::is_ready() {
+                detect::warm();
                 return LRESULT(0);
             }
             let action = with_state(|s| {
@@ -1584,12 +1879,20 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             }
         }
         WM_APP_TYPED => {
-            if tray::get(&tray::ENABLED) {
-                SetTimer(window, TIMER_IDLE, IDLE_MS, None); // restarts on every key
+            if fields::is_safe() {
+                if tray::get(&tray::ENABLED) {
+                    detect::warm();
+                    SetTimer(window, TIMER_IDLE, IDLE_MS, None); // restarts on every key
+                }
+                warm_spell_if_enabled();
             }
         }
         WM_TIMER if wparam.0 == TIMER_IDLE => {
             let _ = KillTimer(window, TIMER_IDLE);
+            if tray::get(&tray::ENABLED) && fields::is_safe() && !detect::is_ready() {
+                detect::warm();
+                return LRESULT(0);
+            }
             let action = with_state(|s| {
                 let finished = s.run.last().map_or(true, |k| k.is_sep());
                 if finished || !tray::get(&tray::ENABLED) || !fields::is_safe() {
@@ -1612,8 +1915,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_APP_FIELD => {
             if wparam.0 & fields::FLAG_MOVED != 0 {
-                // a word cut off by the move can't be judged or retyped
-                with_state(|s| s.skip_word = s.run.last().is_some_and(|k| !k.is_sep()));
+                // the caret may be inside a word in the new field
+                with_state(|s| s.skip_word = true);
                 wipe_text(window);
             } else if !fields::is_safe() {
                 wipe_text(window);
@@ -1650,7 +1953,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         WM_APP_UNDO => {
             let undone = with_state(|s| {
                 let fix = s.undone.take()?;
-                let switch = s.layout_switch(fix.typed);
+                let switch = if fix.spelling.is_some() { None } else { s.layout_switch(fix.typed) };
                 Some((fix.candidate, switch))
             })
             .flatten();
@@ -1693,12 +1996,11 @@ pub fn run() -> Result<()> {
         // saved settings (defaults on first run, written back so the file exists)
         let saved = settings::load();
         tray::apply(&saved);
-        settings::save(&saved);
+        settings::ensure_saved(&saved);
         userwords::load();
         sync_autostart(saved.start_with_windows); // also refreshes the exe path
 
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        load_fonts();
         // COM is needed for the accessibility caret lookup (Chrome, Electron)
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let instance = GetModuleHandleW(None)?;
@@ -1731,7 +2033,7 @@ pub fn run() -> Result<()> {
         TRAY_WINDOW.with(|t| t.set(tray_window.0 as isize));
         TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
         EXIT_REQUEST.with(|t| t.set(RegisterWindowMessageW(w!("TypeFlow.Exit"))));
-        tray::add(tray_window);
+        add_tray_or_retry(tray_window);
 
         let (en_hkl, fa_hkl) = installed_layouts();
         if en_hkl.is_none() || fa_hkl.is_none() {
@@ -1746,8 +2048,11 @@ pub fn run() -> Result<()> {
                 fa_hkl,
                 seq: 0,
                 generation: 0,
-                rctrl_down: false,
-                rctrl_alone: false,
+                accept_keys: tray::accept_keys(),
+                accept_keys_ver: tray::accept_keys_version(),
+                tap_down: None,
+                tap_mod: None,
+                swallowed_vks: Vec::new(),
                 pending: None,
                 bubble: None,
                 last_fix: None,
@@ -1762,7 +2067,6 @@ pub fn run() -> Result<()> {
                 undone: None,
             })
         });
-        sync_spell();
 
         let _kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0)?;
         let _mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0)?;
@@ -1802,8 +2106,11 @@ mod tests {
             fa_hkl: None,
             seq: 0,
             generation: 0,
-            rctrl_down: false,
-            rctrl_alone: false,
+            accept_keys: settings::default_accept_keys(),
+            accept_keys_ver: tray::accept_keys_version(),
+            tap_down: None,
+            tap_mod: None,
+            swallowed_vks: Vec::new(),
             pending: None,
             bubble: None,
             last_fix: None,
@@ -1848,7 +2155,8 @@ mod tests {
         press(&mut st, KEY_A);
         fields::set_safe_for_test(None);
         assert_eq!(fields::pokes_for_test(), before, "must not withdraw a valid confirmation");
-        assert_eq!(st.run.len(), 1);
+        // the caret may be mid-word in the new field: the first word is left alone
+        assert!(st.run.is_empty() && st.skip_word);
     }
 
     #[test]
@@ -1896,11 +2204,74 @@ mod tests {
         let mut st = settled();
         press(&mut st, KEY_A);
         assert_eq!(st.run.len(), 1);
-        st.auto_fix = Some(AutoFix { start: 0, seq: st.seq, generation: st.generation, at: Instant::now(), typed: Lang::En, candidate: None });
+        st.auto_fix = Some(AutoFix { start: 0, seq: st.seq, generation: st.generation, at: Instant::now(), typed: Lang::En, candidate: None, spelling: None });
         fields::set_safe_for_test(Some(false));
         press(&mut st, KEY_A);
         fields::set_safe_for_test(None);
         assert!(st.run.is_empty() && st.auto_fix.is_none());
+    }
+
+    /// Types the keys of `KEY_A` `n` times then Space; returns how many were recorded.
+    fn word_then_space(st: &mut State, n: usize) -> usize {
+        for _ in 0..n {
+            press(st, KEY_A);
+        }
+        let recorded = st.run.len();
+        press(st, KEY_SPACE);
+        recorded
+    }
+
+    #[test]
+    fn a_word_continued_after_a_click_is_left_alone() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        st.on_click(POINT { x: 500, y: 20 });
+        assert_eq!(word_then_space(&mut st, 3), 0, "the end of a word whose start wasn't seen");
+        assert!(st.run.is_empty() && !st.skip_word);
+        assert_eq!(word_then_space(&mut st, 3), 3, "the next word is checked as usual");
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn moving_the_caret_skips_the_next_word_but_enter_does_not() {
+        fields::set_safe_for_test(Some(true));
+        let none = Modifiers::default();
+        for (vk, scan) in [(VK_LEFT.0 as u32, 0x4B), (VK_HOME.0 as u32, 0x47), (VK_DELETE.0 as u32, 0x53)] {
+            let mut st = settled();
+            st.on_key_with_mods(vk, scan, none);
+            assert_eq!(word_then_space(&mut st, 2), 0, "{vk:#x}");
+        }
+        let mut st = settled();
+        st.on_key_with_mods(VK_RETURN.0 as u32, 0x1C, none);
+        assert_eq!(word_then_space(&mut st, 2), 2);
+        // a shortcut such as Ctrl+V may leave the caret mid-word too
+        let mut st = settled();
+        st.on_key_with_mods(0x56, 0x2F, Modifiers { ctrl: true, ..none });
+        assert_eq!(word_then_space(&mut st, 2), 0);
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn backspacing_into_unseen_text_skips_the_word() {
+        fields::set_safe_for_test(Some(true));
+        let none = Modifiers::default();
+        let mut st = settled();
+        press(&mut st, KEY_A);
+        st.on_key_with_mods(0x08, 0x0E, none); // deletes our own key: still a known start
+        assert!(!st.skip_word);
+        st.on_key_with_mods(0x08, 0x0E, none); // deletes text that was already there
+        assert_eq!(word_then_space(&mut st, 2), 0);
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn a_half_space_does_not_end_an_unseen_word() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        st.skip_word = true;
+        st.on_key_with_mods(0x20, 0x39, Modifiers { shift: true, ..Modifiers::default() });
+        assert!(st.skip_word, "Shift+Space can join two halves of a Persian word");
+        fields::set_safe_for_test(None);
     }
 
     #[test]
@@ -1938,9 +2309,136 @@ mod tests {
     fn right_ctrl_is_not_tracked_in_a_secure_field() {
         fields::set_safe_for_test(Some(false));
         let mut st = settled();
-        st.on_key(VK_RCTRL_CODE, 0x1D);
+        st.on_key_with_mods(VK_RCTRL_CODE, 0x1D, Modifiers { ctrl: true, ..Modifiers::default() });
         fields::set_safe_for_test(None);
-        assert!(!st.rctrl_down && !st.rctrl_alone);
+        assert!(st.tap_down.is_none() && st.tap_mod.is_none());
+    }
+
+    #[test]
+    fn default_accept_keys_work_for_both_hint_and_spell() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        let none = Modifiers::default();
+        let ctrl = Modifiers { ctrl: true, ..none };
+
+        // Neither popup open -> Tab passes through; Right Ctrl still arms tap.
+        assert!(!st.on_key_with_mods(VK_TAB_CODE, 0x0F, none));
+        assert!(!st.on_key_with_mods(VK_RCTRL_CODE, 0x1D, ctrl));
+        assert_eq!(st.tap_mod.map(|(vk, _)| vk), Some(VK_RCTRL_CODE));
+        assert!(!st.on_key_up(VK_RCTRL_CODE));
+        assert!(st.tap_mod.is_none());
+
+        // Hint bubble open -> Tab swallows down and up; Right Ctrl arms tap.
+        hint_on(&mut st, "sghl ");
+        assert!(st.on_key_with_mods(VK_TAB_CODE, 0x0F, none));
+        assert!(st.on_key_up(VK_TAB_CODE));
+        assert!(!st.on_key_up(VK_TAB_CODE));
+        st.bubble = None;
+
+        // Spell list open -> Tab swallows; Right Ctrl arms tap.
+        type_en(&mut st, "recieve ");
+        let end = st.run.len();
+        two_choices(&mut st, end);
+        assert!(st.on_key_with_mods(VK_TAB_CODE, 0x0F, none));
+        assert!(st.on_key_up(VK_TAB_CODE));
+        assert!(!st.on_key_with_mods(VK_RCTRL_CODE, 0x1D, ctrl));
+        assert_eq!(st.tap_mod.map(|(vk, _)| vk), Some(VK_RCTRL_CODE));
+        assert!(!st.on_key_up(VK_RCTRL_CODE));
+
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn custom_combo_accepts_popup_and_passes_through_without_popup() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        let ctrl_space = AcceptKey { ctrl: true, alt: false, shift: false, win: false, vk: 0x20 };
+        st.accept_keys = vec![ctrl_space];
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+
+        // No popup -> Ctrl+Space passes through.
+        assert!(!st.on_key_with_mods(0x20, 0x39, ctrl));
+        assert!(st.swallowed_vks.is_empty());
+
+        // Bubble showing -> Ctrl+Space swallows key-down and matching key-up.
+        hint_on(&mut st, "sghl ");
+        assert!(st.on_key_with_mods(0x20, 0x39, ctrl));
+        assert!(st.on_key_up(0x20));
+        assert!(!st.on_key_up(0x20));
+        st.bubble = None;
+
+        // Spell list showing -> Ctrl+Space swallows key-down and matching key-up.
+        type_en(&mut st, "recieve ");
+        let end = st.run.len();
+        two_choices(&mut st, end);
+        assert!(st.on_key_with_mods(0x20, 0x39, ctrl));
+        assert!(st.on_key_up(0x20));
+
+        // Tab is no longer configured -> passes through even with popup open.
+        assert!(!st.on_key_with_mods(VK_TAB_CODE, 0x0F, Modifiers::default()));
+
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn custom_accept_keys_are_blocked_in_a_secure_field() {
+        let mut st = settled();
+        st.accept_keys = vec![
+            AcceptKey::key(VK_TAB_CODE),
+            AcceptKey::key(0xA2),
+            AcceptKey::key(VK_RCTRL_CODE),
+            AcceptKey { ctrl: true, alt: false, shift: false, win: false, vk: 0x20 },
+        ];
+        hint_on(&mut st, "sghl ");
+
+        fields::set_safe_for_test(Some(false));
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        assert!(!st.on_key_with_mods(VK_TAB_CODE, 0x0F, Modifiers::default()));
+        assert!(!st.on_key_with_mods(0x20, 0x39, ctrl));
+        assert!(!st.on_key_with_mods(0xA2, 0x1D, ctrl));
+        assert!(!st.on_key_with_mods(VK_RCTRL_CODE, 0x1D, ctrl));
+        fields::set_safe_for_test(None);
+
+        assert!(st.run.is_empty());
+        assert!(st.tap_mod.is_none());
+        assert!(st.swallowed_vks.is_empty());
+    }
+
+    #[test]
+    fn modifier_tap_cancels_on_other_key_or_click() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        st.accept_keys = vec![AcceptKey::key(0xA2), AcceptKey::key(VK_RCTRL_CODE)];
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+
+        // Left Ctrl followed by 'C' cancels the tap.
+        assert!(!st.on_key_with_mods(0xA2, 0x1D, ctrl));
+        assert!(st.tap_mod.is_some());
+        assert!(!st.on_key_with_mods(0x43, 0x2E, ctrl));
+        assert!(st.tap_mod.is_none());
+        assert!(!st.on_key_up(0xA2));
+
+        // Right Ctrl followed by a mouse click cancels the tap.
+        assert!(!st.on_key_with_mods(VK_RCTRL_CODE, 0x1D, ctrl));
+        assert!(st.tap_mod.is_some());
+        st.on_click(POINT { x: 10, y: 10 });
+        assert!(st.tap_mod.is_none());
+
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn unconfirmed_field_never_records_keys_or_typing_state() {
+        fields::set_safe_for_test(Some(false));
+        let mut st = settled();
+        for key in [KEY_A, KEY_A, KEY_SPACE, KEY_1, (VK_RETURN.0 as u32, 0x1C)] {
+            press(&mut st, key);
+        }
+        fields::set_safe_for_test(None);
+        assert!(st.run.is_empty());
+        assert!(st.auto_fix.is_none());
+        assert!(st.bubble.is_none());
+        assert!(st.spell.is_none());
     }
 
     /// Simulates typing `s` with the English layout active.
@@ -2051,7 +2549,7 @@ mod tests {
         type_en(&mut st, "it");
         choose(&mut st, end, "receive");
         match st.accept_spell(false) {
-            Action::Replace { backspaces, text } => assert_eq!((backspaces, text.as_str()), (10, "receive it")),
+            Action::Replace { backspaces, text, auto } => assert_eq!((backspaces, text.as_str(), auto), (10, "receive it", false)),
             _ => panic!("expected a replacement"),
         }
         assert_eq!(st.text_of(0, st.run.len()), "receive it");
@@ -2066,6 +2564,92 @@ mod tests {
         choose(&mut st, end, "hello");
         assert!(matches!(st.accept_spell(false), Action::Replace { backspaces: 7, .. }));
         assert_eq!(st.run.len(), 6);
+    }
+
+    // ------------------------------------------------- auto-correct when sure ---
+    fn typo_target(st: &mut State, typed: &str) -> SpellTarget {
+        type_en(st, typed);
+        st.spell_target(st.run.len()).unwrap().0
+    }
+
+    fn one(word: &str, confidence: f32) -> Vec<Suggestion> {
+        vec![Suggestion { word: word.into(), confidence }, Suggestion { word: "other".into(), confidence: 1.0 - confidence }]
+    }
+
+    #[test]
+    fn a_sure_typo_is_fixed_without_asking() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = state();
+        let target = typo_target(&mut st, "recieve ");
+        let action = st.spell_result(target, one("receive", 0.97), true);
+        fields::set_safe_for_test(None);
+        match action {
+            Action::Replace { backspaces, text, auto } => assert_eq!((backspaces, text.as_str(), auto), (8, "receive ", true)),
+            _ => panic!("expected an automatic replacement"),
+        }
+        assert_eq!(st.text_of(0, st.run.len()), "receive ");
+        assert!(st.spell.is_none());
+        // Ctrl+Z right after it can reject the fix, without switching layout
+        let fix = st.fresh_auto_fix().expect("undoable");
+        assert!(fix.spelling.is_some());
+        assert_eq!(fix.candidate.map(|c| c.word).as_deref(), Some("recieve"));
+    }
+
+    #[test]
+    fn the_hotkey_puts_back_the_typed_word_after_auto_correct() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = state();
+        type_en(&mut st, "I ");
+        let target = typo_target(&mut st, "recieve, ");
+        assert!(matches!(st.spell_result(target, one("receive", 0.99), true), Action::Replace { auto: true, .. }));
+        fields::set_safe_for_test(None);
+        assert_eq!(st.text_of(0, st.run.len()), "I receive, ");
+        match st.on_hotkey() {
+            (Action::Replace { backspaces, text, auto }, Some(c)) => {
+                assert_eq!((backspaces, text.as_str(), auto, c.word.as_str()), (9, "recieve, ", false, "recieve"))
+            }
+            _ => panic!("expected the typed word back"),
+        }
+        assert_eq!(st.text_of(0, st.run.len()), "I recieve, ");
+        assert!(st.auto_fix.is_none());
+    }
+
+    #[test]
+    fn an_unsure_typo_only_shows_the_list() {
+        fields::set_safe_for_test(Some(true));
+        for (confidence, auto) in [(0.95, true), (0.6, true), (0.99, false)] {
+            let mut st = state();
+            let target = typo_target(&mut st, "recieve ");
+            let action = st.spell_result(target, one("receive", confidence), auto);
+            assert!(matches!(action, Action::ShowSpell { .. }), "{confidence} {auto}");
+            assert_eq!(st.text_of(0, st.run.len()), "recieve ");
+            assert!(st.auto_fix.is_none());
+        }
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn auto_correct_waits_for_the_list_when_typing_went_on() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = state();
+        let target = typo_target(&mut st, "recieve ");
+        type_en(&mut st, "it");
+        let action = st.spell_result(target, one("receive", 0.99), true);
+        fields::set_safe_for_test(None);
+        assert!(matches!(action, Action::ShowSpell { .. }));
+        assert_eq!(st.text_of(0, st.run.len()), "recieve it");
+    }
+
+    #[test]
+    fn auto_correct_never_touches_a_secure_field() {
+        fields::set_safe_for_test(Some(false));
+        let mut st = state();
+        let target = typo_target(&mut st, "recieve ");
+        let action = st.spell_result(target, one("receive", 0.99), true);
+        fields::set_safe_for_test(None);
+        assert!(matches!(action, Action::None));
+        assert_eq!(st.text_of(0, st.run.len()), "recieve ");
+        assert!(st.spell.is_none() && st.auto_fix.is_none());
     }
 
     fn two_choices(st: &mut State, end: usize) {
@@ -2086,7 +2670,7 @@ mod tests {
         st.move_spell(false);
         assert!(st.spell.as_ref().unwrap().navigated);
         match st.accept_spell(true) {
-            Action::Replace { backspaces, text } => assert_eq!((backspaces, text.as_str()), (8, "relieve ")),
+            Action::Replace { backspaces, text, .. } => assert_eq!((backspaces, text.as_str()), (8, "relieve ")),
             _ => panic!("expected a replacement"),
         }
         assert_eq!(st.text_of(0, st.run.len()), "relieve ");
@@ -2114,6 +2698,41 @@ mod tests {
         two_choices(&mut st, end);
         st.hover_spell(1);
         assert!(!st.spell.as_ref().unwrap().navigated);
+    }
+
+    #[test]
+    fn add_to_dictionary_row_is_selectable_and_adds_the_typed_word() {
+        let mut st = state();
+        type_en(&mut st, "marmonix ");
+        let end = st.run.len();
+        two_choices(&mut st, end);
+        // Move down past the 2 suggestions to the bottom "Add to dictionary" row (index 2).
+        st.move_spell(false);
+        st.move_spell(false);
+        assert_eq!(st.spell.as_ref().unwrap().selected, 2);
+        match st.accept_spell(false) {
+            Action::AddWord { lang, word } => assert_eq!((lang, word.as_str()), (Lang::En, "marmonix")),
+            _ => panic!("expected AddWord action"),
+        }
+        // Typed text stays untouched.
+        assert_eq!(st.text_of(0, st.run.len()), "marmonix ");
+
+        // Wrapping up from row 0 lands directly on "Add to dictionary".
+        two_choices(&mut st, end);
+        st.move_spell(true);
+        assert_eq!(st.spell.as_ref().unwrap().selected, 2);
+        // Clicking the bottom row also works via hover_spell + accept_spell.
+        st.hover_spell(2);
+        assert!(matches!(st.accept_spell(false), Action::AddWord { lang: Lang::En, .. }));
+    }
+
+    #[test]
+    fn add_to_dictionary_is_blocked_in_a_secure_field() {
+        userwords::clear_for_test();
+        fields::set_safe_for_test(Some(false));
+        perform(HWND::default(), Action::AddWord { lang: Lang::En, word: "marmonix".into() });
+        fields::set_safe_for_test(None);
+        assert!(!userwords::contains(Lang::En, "marmonix"));
     }
 
     #[test]
@@ -2195,8 +2814,8 @@ mod tests {
     fn auto_fixed(st: &mut State) {
         type_en(st, "sghl ");
         let candidate = Candidate { start: 0, end: 4, generation: st.generation, lang: Lang::En, word: "sghl".into() };
-        let _ = st.convert_from(0, Lang::Fa);
-        st.auto_fix = Some(AutoFix { start: 0, seq: st.seq, generation: st.generation, at: Instant::now(), typed: Lang::En, candidate: Some(candidate) });
+        let _ = st.convert_from(0, Lang::Fa, true);
+        st.auto_fix = Some(AutoFix { start: 0, seq: st.seq, generation: st.generation, at: Instant::now(), typed: Lang::En, candidate: Some(candidate), spelling: None });
     }
 
     #[test]
@@ -2281,12 +2900,13 @@ mod tests {
 
     #[test]
     fn all_sounds_are_valid_wavs() {
-        for wav in [LAYOUT_WAV, TYPO_WAV, FIELD_WAV] {
+        for wav in [LAYOUT_WAV, AUTO_FIX_WAV, TYPO_WAV, FIELD_WAV] {
             assert_eq!(&wav[..4], b"RIFF");
             assert_eq!(&wav[8..16], b"WAVEfmt ");
             assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize, wav.len() - 8);
         }
         assert_ne!(LAYOUT_WAV, TYPO_WAV);
+        assert_ne!(LAYOUT_WAV, AUTO_FIX_WAV);
     }
 }
 

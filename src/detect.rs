@@ -13,6 +13,7 @@
 //! list entry `می‌خوام`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::mapping::{is_persian_char, normalize_fa};
@@ -62,24 +63,28 @@ pub struct Lexicon {
 impl Lexicon {
     /// `data`: one `word<TAB>zipf` per line.
     fn parse(data: &str, persian: bool) -> Self {
-        let mut freq: HashMap<String, f64> = HashMap::new();
-        let mut counts: HashMap<(char, char), f64> = HashMap::new();
-        let mut totals: HashMap<char, f64> = HashMap::new();
+        let mut freq: HashMap<String, f64> = HashMap::with_capacity(if persian { 32_768 } else { 70_000 });
+        let mut counts: HashMap<(char, char), f64> = HashMap::with_capacity(if persian { 1_500 } else { 900 });
+        let mut totals: HashMap<char, f64> = HashMap::with_capacity(64);
 
         for line in data.lines() {
             let Some((word, zipf)) = line.trim_end_matches('\r').split_once('\t') else { continue };
             let Ok(z) = zipf.parse::<f64>() else { continue };
             let key = if persian { fa_key(word) } else { word.to_string() };
-            let entry = freq.entry(key.clone()).or_insert(0.0);
-            if z > *entry {
-                *entry = z;
-            }
             // character bigram model, weighted by word frequency
             let weight = 10f64.powf(z - 3.0);
-            let chars: Vec<char> = std::iter::once('^').chain(key.chars()).chain(std::iter::once('$')).collect();
-            for pair in chars.windows(2) {
-                *counts.entry((pair[0], pair[1])).or_insert(0.0) += weight;
-                *totals.entry(pair[0]).or_insert(0.0) += weight;
+            let mut prev = '^';
+            for ch in key.chars().chain(std::iter::once('$')) {
+                *counts.entry((prev, ch)).or_insert(0.0) += weight;
+                *totals.entry(prev).or_insert(0.0) += weight;
+                prev = ch;
+            }
+            if let Some(entry) = freq.get_mut(&key) {
+                if z > *entry {
+                    *entry = z;
+                }
+            } else {
+                freq.insert(key, z);
             }
         }
 
@@ -112,6 +117,21 @@ impl Lexicon {
 }
 
 static LEXICONS: OnceLock<(Lexicon, Lexicon)> = OnceLock::new();
+static WARMING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_ready() -> bool {
+    LEXICONS.get().is_some()
+}
+
+/// Starts building the word lists on a background thread if not ready yet.
+pub fn warm() {
+    if is_ready() || WARMING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("typeflow-lexicon".into()).spawn(|| {
+        let _ = lexicons();
+    });
+}
 
 /// (English, Persian). Built on first use from the word lists embedded in the exe.
 pub fn lexicons() -> &'static (Lexicon, Lexicon) {
@@ -225,13 +245,16 @@ pub fn decide(en_str: &str, fa_str: &str, typed: Lang, context: Option<Lang>) ->
         return verdict(if sure { Confidence::Sure } else { Confidence::Unsure });
     }
 
-    // neither reading is a known word -> character-level guess (hint only)
-    if own == 0.0 && other == 0.0 && f_len >= 4 {
+    // unknown in the typed language -> character-level check (hint only);
+    // words that exist in the other list below 2.8 (e.g. `retry`, `toolbar`)
+    // already have dictionary evidence, so they need a smaller bigram margin.
+    if own == 0.0 && f_len >= 4 {
         let (lp_own, lp_other) = match typed {
             Lang::En => (if e.is_empty() { -9.0 } else { en_lex.avg_logprob(&e) }, fa_lex.avg_logprob(&f)),
             Lang::Fa => (fa_lex.avg_logprob(&f), en_lex.avg_logprob(&e)),
         };
-        if lp_other - lp_own >= 1.6 && lp_other > -3.6 {
+        let min_gap = if other > 0.0 { 0.8 } else { 1.6 };
+        if lp_other - lp_own >= min_gap && (other > 0.0 || lp_other > -3.6) {
             return verdict(Confidence::Unsure);
         }
     }
@@ -354,6 +377,15 @@ mod tests {
         for (typed, want) in [("غخع", "you"), ("ئثشد", "mean"), ("اثممخ", "hello"), ("حقهزث", "price"), ("فخئخققخص", "tomorrow")] {
             let v = typed_fa(typed, None).unwrap_or_else(|| panic!("no verdict for {typed}"));
             assert_eq!((v.confidence, v.replacement.as_str(), v.target), (Confidence::Sure, want, Lang::En), "{typed}");
+        }
+    }
+
+    #[test]
+    fn rare_listed_words_still_get_a_hint() {
+        for want in ["retry", "toolbar", "checkbox", "keystroke"] {
+            let typed = en_to_fa(want);
+            let v = typed_fa(&typed, None).unwrap_or_else(|| panic!("no verdict for {typed} ({want})"));
+            assert_eq!((v.confidence, v.replacement.as_str(), v.target), (Confidence::Unsure, want, Lang::En), "{want}");
         }
     }
 

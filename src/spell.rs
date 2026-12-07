@@ -166,10 +166,12 @@ fn deletes(word: &[char], left: usize, out: &mut HashSet<u32>) {
     if left == 0 || word.len() <= 1 {
         return;
     }
-    for i in 0..word.len() {
-        let mut shorter = word.to_vec();
-        shorter.remove(i);
-        deletes(&shorter, left - 1, out);
+    let len = word.len().min(PREFIX);
+    let mut shorter = ['\0'; PREFIX];
+    for i in 0..len {
+        shorter[..i].copy_from_slice(&word[..i]);
+        shorter[i..len - 1].copy_from_slice(&word[i + 1..len]);
+        deletes(&shorter[..len - 1], left - 1, out);
     }
 }
 
@@ -201,7 +203,7 @@ struct Index {
 
 impl Index {
     fn build(data: &str, lang: Lang) -> Index {
-        let mut best: HashMap<String, (f32, String)> = HashMap::new();
+        let mut best: HashMap<String, (f32, String)> = HashMap::with_capacity(if lang == Lang::En { 70_000 } else { 32_768 });
         for line in data.lines() {
             let Some((word, zipf)) = line.trim_end_matches('\r').split_once('\t') else { continue };
             let Ok(zipf) = zipf.parse::<f32>() else { continue };
@@ -214,10 +216,12 @@ impl Index {
         let mut rows: Vec<(String, (f32, String))> = best.into_iter().collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut pairs = Vec::new();
-        let mut seen = HashSet::new();
+        let mut pairs = Vec::with_capacity(rows.len() * 24);
+        let mut seen = HashSet::with_capacity(64);
+        let mut chars: Vec<char> = Vec::with_capacity(32);
         for (id, (key, _)) in rows.iter().enumerate() {
-            let chars: Vec<char> = key.chars().collect();
+            chars.clear();
+            chars.extend(key.chars());
             seen.clear();
             deletes(&chars[..chars.len().min(PREFIX)], MAX_EDITS, &mut seen);
             pairs.extend(seen.iter().map(|h| (*h, id as u32)));

@@ -5,14 +5,15 @@
 //! are on, grey when they're off.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::settings::{FieldAction, Settings};
+use crate::settings::{self, AcceptKey, FieldAction, Settings, SoundChoice, SoundKind, SoundSettings};
 
 /// Message the shell sends us for clicks on the icon.
 pub const WM_TRAY: u32 = WM_APP + 20;
@@ -22,7 +23,7 @@ const ICON_ID: u32 = 1;
 
 pub const CMD_ENABLED: usize = 1;
 pub const CMD_AUTO_FIX: usize = 2;
-pub const CMD_DING: usize = 3;
+pub const CMD_SOUNDS: usize = 3;
 pub const CMD_AUTOSTART: usize = 4;
 pub const CMD_AUTOCORRECT_EN: usize = 5;
 pub const CMD_AUTOCORRECT_FA: usize = 6;
@@ -33,23 +34,67 @@ pub const CMD_FIELD_NOTIFY: usize = 11;
 pub const CMD_FIELD_DISABLE: usize = 12;
 pub const CMD_LEARN: usize = 13;
 pub const CMD_WORDS: usize = 14;
+pub const CMD_ACCEPT_KEYS: usize = 15;
+pub const CMD_AUTOCORRECT_AUTO: usize = 16;
 
 /// Hints on/off.
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Convert automatically when sure, instead of only showing a hint.
 pub static AUTO_FIX: AtomicBool = AtomicBool::new(false);
-/// Short ding when a new bubble appears.
-pub static DING: AtomicBool = AtomicBool::new(true);
 /// Run at Windows sign-in.
 pub static START_WITH_WINDOWS: AtomicBool = AtomicBool::new(true);
 /// Auto-correct for English text.
 pub static AUTOCORRECT_EN: AtomicBool = AtomicBool::new(false);
 /// Auto-correct for Persian text.
 pub static AUTOCORRECT_FA: AtomicBool = AtomicBool::new(false);
+/// Apply a typo fix without asking when its confidence is over 95%.
+pub static AUTOCORRECT_AUTO: AtomicBool = AtomicBool::new(false);
 /// Learn a word once its hint or auto-fix was rejected 4 times.
 pub static LEARN_WORDS: AtomicBool = AtomicBool::new(false);
 /// Password and number fields (a `FieldAction`).
 static FIELD_ACTION: AtomicU8 = AtomicU8::new(FieldAction::English as u8);
+/// Per-category sound selection.
+static SOUNDS: OnceLock<Mutex<SoundSettings>> = OnceLock::new();
+/// Keys or key combinations that accept a suggestion popup.
+static ACCEPT_KEYS: OnceLock<Mutex<Vec<AcceptKey>>> = OnceLock::new();
+static ACCEPT_KEYS_VER: AtomicU64 = AtomicU64::new(1);
+
+fn accept_keys_lock() -> &'static Mutex<Vec<AcceptKey>> {
+    ACCEPT_KEYS.get_or_init(|| Mutex::new(settings::default_accept_keys()))
+}
+
+pub fn accept_keys() -> Vec<AcceptKey> {
+    accept_keys_lock().lock().map_or_else(|_| settings::default_accept_keys(), |k| k.clone())
+}
+
+pub fn set_accept_keys(keys: Vec<AcceptKey>) {
+    if let Ok(mut lock) = accept_keys_lock().lock() {
+        *lock = keys;
+        ACCEPT_KEYS_VER.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub fn accept_keys_version() -> u64 {
+    ACCEPT_KEYS_VER.load(Ordering::Acquire)
+}
+
+fn sounds_lock() -> &'static Mutex<SoundSettings> {
+    SOUNDS.get_or_init(|| Mutex::new(SoundSettings::default()))
+}
+
+pub fn sound(kind: SoundKind) -> SoundChoice {
+    sounds_lock().lock().map_or_else(|_| SoundChoice::Default, |s| s.get(kind).clone())
+}
+
+pub fn sounds() -> SoundSettings {
+    sounds_lock().lock().map_or_else(|_| SoundSettings::default(), |s| s.clone())
+}
+
+pub fn set_sound(kind: SoundKind, choice: SoundChoice) {
+    if let Ok(mut s) = sounds_lock().lock() {
+        s.set(kind, choice);
+    }
+}
 
 pub fn field_action() -> FieldAction {
     match FIELD_ACTION.load(Ordering::Relaxed) {
@@ -75,24 +120,30 @@ pub fn active() -> bool {
 pub fn apply(s: &Settings) {
     ENABLED.store(s.enabled, Ordering::Relaxed);
     AUTO_FIX.store(s.auto_fix, Ordering::Relaxed);
-    DING.store(s.sound, Ordering::Relaxed);
     START_WITH_WINDOWS.store(s.start_with_windows, Ordering::Relaxed);
     AUTOCORRECT_EN.store(s.autocorrect_en, Ordering::Relaxed);
     AUTOCORRECT_FA.store(s.autocorrect_fa, Ordering::Relaxed);
+    AUTOCORRECT_AUTO.store(s.autocorrect_auto, Ordering::Relaxed);
     LEARN_WORDS.store(s.learn_words, Ordering::Relaxed);
     set_field_action(s.field_action);
+    set_accept_keys(s.accept_keys.clone());
+    if let Ok(mut lock) = sounds_lock().lock() {
+        *lock = s.sounds.clone();
+    }
 }
 
 pub fn current() -> Settings {
     Settings {
         enabled: get(&ENABLED),
         auto_fix: get(&AUTO_FIX),
-        sound: get(&DING),
         start_with_windows: get(&START_WITH_WINDOWS),
         autocorrect_en: get(&AUTOCORRECT_EN),
         autocorrect_fa: get(&AUTOCORRECT_FA),
+        autocorrect_auto: get(&AUTOCORRECT_AUTO),
         field_action: field_action(),
         learn_words: get(&LEARN_WORDS),
+        accept_keys: accept_keys(),
+        sounds: sounds(),
     }
 }
 
@@ -121,25 +172,26 @@ fn notify_data(window: HWND, icon: HICON) -> NOTIFYICONDATAW {
     data
 }
 
-fn set_icon(window: HWND, message: NOTIFY_ICON_MESSAGE) {
+fn set_icon(window: HWND, message: NOTIFY_ICON_MESSAGE) -> bool {
     let icon = make_icon(get(&ENABLED));
     unsafe {
-        let _ = Shell_NotifyIconW(message, &notify_data(window, icon));
+        let ok = Shell_NotifyIconW(message, &notify_data(window, icon)).as_bool();
         let old = CURRENT_ICON.with(|c| c.replace(icon.0 as isize));
         if old != 0 {
             let _ = DestroyIcon(HICON(old as _));
         }
+        ok
     }
 }
 
 /// Adds the icon (also call again when Explorer restarts: "TaskbarCreated").
-pub fn add(window: HWND) {
-    set_icon(window, NIM_ADD);
+pub fn add(window: HWND) -> bool {
+    set_icon(window, NIM_ADD)
 }
 
 /// Redraws the icon and tooltip after a setting changed.
 pub fn update(window: HWND) {
-    set_icon(window, NIM_MODIFY);
+    let _ = set_icon(window, NIM_MODIFY);
 }
 
 pub fn remove(window: HWND) {
@@ -180,7 +232,8 @@ pub fn show_menu(window: HWND) -> usize {
         item(MF_STRING | check(&AUTO_FIX), CMD_AUTO_FIX, w!("Auto-fix when sure"));
         item(MF_STRING | check(&LEARN_WORDS), CMD_LEARN, w!("Learn new words"));
         item(MF_STRING, CMD_WORDS, w!("Add word…"));
-        item(MF_STRING | check(&DING), CMD_DING, w!("Sound"));
+        item(MF_STRING, CMD_ACCEPT_KEYS, w!("Accept key…"));
+        item(MF_STRING, CMD_SOUNDS, w!("Sounds…"));
         item(MF_STRING | check(&START_WITH_WINDOWS), CMD_AUTOSTART, w!("Start with Windows"));
         item(MF_SEPARATOR, 0, PCWSTR::null());
         item(MF_STRING, CMD_EXIT, w!("Exit"));

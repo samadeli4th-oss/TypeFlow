@@ -135,6 +135,7 @@ fn with_fonts<R>(dpi: i32, f: impl FnOnce(&Fonts) -> R) -> R {
             }
         }
         f(slot.get_or_insert_with(|| unsafe {
+            crate::win::load_fonts();
             let make = |size: i32, weight: i32, face: PCWSTR| {
                 CreateFontW(-px(size, dpi), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET.0 as u32,
                     OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, face)

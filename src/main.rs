@@ -10,11 +10,15 @@
 
 mod detect;
 #[cfg(windows)]
+mod acceptkeys;
+#[cfg(windows)]
 mod fields;
 mod mapping;
 #[cfg(windows)]
 mod panel;
 mod settings;
+#[cfg(windows)]
+mod sounds;
 mod spell;
 #[cfg(windows)]
 mod suggest;
@@ -30,9 +34,7 @@ mod words;
 fn main() {
     #[cfg(windows)]
     {
-        let started = std::time::Instant::now();
-        detect::lexicons(); // build the dictionaries before the hook starts
-        println!("TypeFlow: word lists loaded in {:?}", started.elapsed());
+        println!("TypeFlow started.");
         println!("Type anywhere. Tab = accept hint, Esc = dismiss, Pause or Right Ctrl tap = convert last word.");
         println!("Tray icon: left click = TypeFlow window, right click = menu (Exit).");
         if let Err(e) = win::run() {

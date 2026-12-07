@@ -95,10 +95,12 @@ grows to cover the whole phrase.
 
 | Action | What it does |
 |---|---|
-| <kbd>Tab</kbd> (only while the hint is showing) | Convert the text and switch the keyboard layout |
-| **Click** the hint | Same as <kbd>Tab</kbd> |
+| <kbd>Tab</kbd> or tap <kbd>Right Ctrl</kbd> (default accept keys) | Convert the text and switch the keyboard layout |
+| **Click** the hint | Same as pressing an accept key |
 | <kbd>Esc</kbd>, or just ignore it | Dismiss (the hint disappears after 5 seconds) |
 | <kbd>Pause</kbd>, or tap <kbd>Right Ctrl</kbd> on its own | Accept the hint; with no hint, convert the last word |
+
+You can add any number of custom **Accept keys** or key combinations (such as <kbd>Ctrl</kbd>+<kbd>Space</kbd>) from **Accept key** in the TypeFlow window or tray menu.
 
 ### Auto-correct
 
@@ -107,16 +109,32 @@ with <kbd>Space</kbd>, a list of up to 5 corrections appears near the text curso
 each with its confidence, and a sound plays that is different from the wrong-layout sound. Nothing
 changes until you choose one.
 
+Turn on **Auto-correct when sure** (off by default, under the language switches) to skip the list
+when TypeFlow is confident. For each language whose Auto-correct switch is on, if the top
+correction's confidence is over 95%, TypeFlow replaces the word right away and plays the
+**Auto-correct typo** sound. Anything less sure still shows the list, and so does a word you've
+already typed past. To undo a correction, press <kbd>Pause</kbd> or tap <kbd>Right Ctrl</kbd> right
+after it (this puts back the word you typed), or press <kbd>Ctrl</kbd>+<kbd>Z</kbd> in the app,
+within 20 seconds and before typing anything else. If it keeps changing a word you meant, such as a
+name, add that word under **Custom words**.
+
 | Action | What it does |
 |---|---|
-| <kbd>Tab</kbd> or **click** a word | Replace the misspelled word |
-| <kbd>↑</kbd> / <kbd>↓</kbd> | Move through the list |
-| <kbd>Space</kbd> after using <kbd>↑</kbd> / <kbd>↓</kbd> | Replace the word with the selected one, followed by a space |
+| <kbd>Tab</kbd>, tap <kbd>Right Ctrl</kbd>, or **click** a word | Replace the misspelled word (uses your configured **Accept keys**) |
+| <kbd>↑</kbd> / <kbd>↓</kbd> | Move through the list (including **Add to dictionary** at the bottom) |
+| <kbd>Space</kbd> after using <kbd>↑</kbd> / <kbd>↓</kbd> | Apply the selected suggestion or **Add to dictionary** |
+| **Click** **Add to dictionary** | Add the typed word to your Custom words list so it stops being flagged |
 | <kbd>Esc</kbd>, or just ignore it | Dismiss (the list disappears after 5 seconds) |
 
 A wrong-layout hint always comes first. URLs, emails, numbers, ALL CAPS, mixedCase words, and
 capitalized names in mid-sentence are left alone, and colloquial Persian such as `میخوام` counts as
 correct.
+
+TypeFlow only sees the keys you type, never the text already in a field. After a click, a window or
+field switch, the arrow keys, <kbd>Home</kbd>, <kbd>End</kbd>, <kbd>Tab</kbd>, <kbd>Delete</kbd>, a
+shortcut such as <kbd>Ctrl</kbd>+<kbd>V</kbd>, or <kbd>Backspace</kbd> past what you just typed, the
+cursor may be in the middle of a word, so neither hints nor auto-correct look at the next word. They
+start again after the next <kbd>Space</kbd>, or right away after <kbd>Enter</kbd>.
 
 ### Custom words
 
@@ -132,7 +150,7 @@ time you reject it:
 |---|---|
 | <kbd>Esc</kbd> on the hint | The word is still as you typed it |
 | Ignoring the hint | You kept typing after the word until the hint disappeared |
-| Undoing an auto-fix | <kbd>Pause</kbd>, a <kbd>Right Ctrl</kbd> tap, or <kbd>Ctrl</kbd>+<kbd>Z</kbd> right after it, within 20 seconds |
+| Undoing an auto-fix or auto-correct | <kbd>Pause</kbd>, a <kbd>Right Ctrl</kbd> tap, or <kbd>Ctrl</kbd>+<kbd>Z</kbd> right after it, within 20 seconds |
 
 Accepting the hint for a word restarts its count. Learning only looks at single plain words of at
 least 3 letters. It skips anything with digits, symbols or mixed case, and everything typed in a
@@ -150,13 +168,14 @@ what it does in the TypeFlow window:
 | **Notify** | Only plays the sound |
 | **Disable** | Does nothing |
 
-This sound has its own setting, so the **Sound** switch doesn't affect it. In browsers, TypeFlow
+You can choose **No sound**, **Default**, or a custom `.wav` file separately for wrong-layout hints,
+auto-fix layout, typo suggestions, auto-corrected typos, and password/number fields under **Sounds** in the TypeFlow window. In browsers, TypeFlow
 recognizes `password`, `number`, and `tel` inputs. Browsers don't report fields that are only marked
 with `inputmode="numeric"`, so those count as ordinary text, but digits are never recorded anywhere.
 
 TypeFlow doesn't read keys in these fields, in terminals, or in controls it can't identify, so hints
-and auto-correct don't appear there. Right after focus moves, it waits to confirm the new field, so
-the first word typed immediately afterwards may not be checked.
+and auto-correct don't appear there. Right after focus moves, it waits to confirm the new field, and
+the first word typed there isn't checked, since the cursor may be in the middle of a word.
 
 ### Tray icon
 
@@ -167,7 +186,7 @@ Only one copy can run at a time.
 - **Right click**: open the menu
 
 The TypeFlow window holds every setting, including separate **Auto-correct** switches for English
-and فارسی (both off by default). It closes with
+and فارسی (both off by default) and **Auto-correct when sure** (off by default). It closes with
 <kbd>Esc</kbd> or when you click somewhere else. <kbd>Tab</kbd> or the arrow keys move between
 settings, and <kbd>Space</kbd> or <kbd>Enter</kbd> changes one.
 
@@ -178,7 +197,7 @@ settings, and <kbd>Space</kbd> or <kbd>Enter</kbd> changes one.
 | Auto-fix when sure | Off | Convert without asking when TypeFlow is confident |
 | Learn new words | Off | Treat a word as valid after you reject it 4 times |
 | Add word… | | Open the Custom words window |
-| Sound | On | Play one sound for a wrong layout and another for a typo |
+| Sounds… | | Choose no sound, default, or a custom `.wav` file per category |
 | Start with Windows | On | Launch TypeFlow when you sign in |
 | Exit | | Quit TypeFlow |
 
@@ -216,12 +235,17 @@ edit that file by hand:
 ```ini
 enabled=true
 auto_fix=false
-sound=true
 start_with_windows=true
 autocorrect_en=false
 autocorrect_fa=false
+autocorrect_auto=false
 field_action=english
 learn_words=false
+sound_layout=default
+sound_auto_fix=default
+sound_typo=default
+sound_auto_correct=default
+sound_field=default
 ```
 
 Custom words are in `%APPDATA%\TypeFlow\words.txt`, one `language<TAB>word` per line (`en` or
@@ -247,7 +271,9 @@ click, a window switch or <kbd>Enter</kbd>. Nothing you type is sent anywhere. T
 written to disk is your Custom words list: words you add, and, if you turn on **Learn new words**,
 words you rejected 4 times. You can see and remove all of them in the Custom words window.
 TypeFlow has no network code at all. Auto-correct runs on your PC, using TypeFlow's word lists and
-the spellchecker built into Windows.
+the spellchecker built into Windows. **Auto-correct when sure** only retypes a word in a field
+TypeFlow has confirmed is an ordinary text box, through the same check as every other feature. It
+keeps the word it replaced in memory so the fix can be undone, and clears it along with the rest.
 
 TypeFlow only reads keys in a control it has confirmed is an ordinary text box. Password, number and
 terminal input is ignored, and so is any control that can't be identified. Digits are never recorded
@@ -346,7 +372,7 @@ git push origin v0.2.0
 | [`build.rs`](build.rs), [`tools/winres.rs`](tools/winres.rs) | Put the app icon into the exe by writing the resource object directly, so no resource compiler is needed. |
 | [`installer/`](installer/) | The installer: carries the app, installs it for the current user, and uninstalls it. |
 
-The Persian font and the sounds (`layout.wav`, `typo.wav`, and `password-layout.wav` in `assets/sounds/`, played with `PlaySound`) are
+The Persian font and the sounds (`layout.wav`, `auto-fix.wav`, `typo.wav`, and `password-layout.wav` in `assets/sounds/`, played with `PlaySound`) are
 embedded in the exe; the font is registered only for this process, so nothing is installed on your
 system. English uses Segoe UI, which comes with Windows.
 

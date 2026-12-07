@@ -21,7 +21,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::settings::FieldAction;
+use crate::settings::{AcceptKey, FieldAction, SoundChoice, SoundKind, SoundSettings};
 use crate::theme::Theme;
 use crate::tray;
 use crate::userwords;
@@ -48,6 +48,10 @@ enum Row {
     Radio(Radio),
     /// Opens the Custom words window.
     Words,
+    /// Opens the Accept key window.
+    AcceptKeys,
+    /// Opens the Sounds window.
+    Sounds,
     Exit,
 }
 
@@ -59,21 +63,23 @@ const fn radio(cmd: usize, action: FieldAction, title: &'static str) -> Row {
     Row::Radio(Radio { cmd, action, title })
 }
 
-static ROWS: [Row; 16] = [
+static ROWS: [Row; 18] = [
     Row::Section("Layout switching"),
     switch(tray::CMD_ENABLED, &tray::ENABLED, "Layout hints", "Show a hint for the wrong layout", false),
     switch(tray::CMD_AUTO_FIX, &tray::AUTO_FIX, "Auto-fix when sure", "Convert without asking", false),
     switch(tray::CMD_LEARN, &tray::LEARN_WORDS, "Learn new words", "Keep words you reject 4 times", false),
     Row::Words,
-    switch(tray::CMD_DING, &tray::DING, "Sound", "Play a sound for hints and typos", false),
-    Row::Section("Auto-correct"),
+    Row::Section("Typo"),
     switch(tray::CMD_AUTOCORRECT_EN, &tray::AUTOCORRECT_EN, "English", "Suggest fixes for typos", false),
     switch(tray::CMD_AUTOCORRECT_FA, &tray::AUTOCORRECT_FA, "فارسی", "پیشنهاد اصلاح غلط‌های املایی", true),
+    switch(tray::CMD_AUTOCORRECT_AUTO, &tray::AUTOCORRECT_AUTO, "Auto-correct when sure", "Fix typos over 95% without asking", false),
     Row::Section("Password and number fields"),
     radio(tray::CMD_FIELD_ENGLISH, FieldAction::English, "Change keyboard to English"),
     radio(tray::CMD_FIELD_NOTIFY, FieldAction::Notify, "Notify"),
     radio(tray::CMD_FIELD_DISABLE, FieldAction::Disable, "Disable"),
     Row::Section("General"),
+    Row::AcceptKeys,
+    Row::Sounds,
     switch(tray::CMD_AUTOSTART, &tray::START_WITH_WINDOWS, "Start with Windows", "Open TypeFlow when you sign in", false),
     Row::Exit,
 ];
@@ -104,9 +110,35 @@ fn px(v: i32, dpi: i32) -> i32 {
 fn row_height(row: &Row) -> i32 {
     match row {
         Row::Section(_) => SECTION,
-        Row::Switch(_) | Row::Words => SWITCH,
+        Row::Switch(_) | Row::Words | Row::AcceptKeys | Row::Sounds => SWITCH,
         Row::Radio(_) => RADIO,
         Row::Exit => EXIT,
+    }
+}
+
+fn accept_keys_summary(keys: &[AcceptKey]) -> String {
+    match keys.len() {
+        0 => "None".to_string(),
+        1 => keys[0].label(),
+        n => format!("{n} keys"),
+    }
+}
+
+fn sounds_summary(s: &SoundSettings) -> &'static str {
+    let all = SoundKind::ALL.map(|k| s.get(k));
+    if all.iter().all(|c| matches!(c, SoundChoice::None)) {
+        "Off"
+    } else if all.iter().any(|c| matches!(c, SoundChoice::Custom(_))) {
+        "Custom"
+    } else if all.iter().all(|c| matches!(c, SoundChoice::Default)) {
+        "Default"
+    } else {
+        match all.iter().filter(|c| !matches!(c, SoundChoice::None)).count() {
+            1 => "1 of 5",
+            2 => "2 of 5",
+            3 => "3 of 5",
+            _ => "4 of 5",
+        }
     }
 }
 
@@ -353,6 +385,8 @@ fn activate(index: usize) {
         Row::Switch(s) => s.cmd,
         Row::Radio(r) => r.cmd,
         Row::Words => tray::CMD_WORDS,
+        Row::AcceptKeys => tray::CMD_ACCEPT_KEYS,
+        Row::Sounds => tray::CMD_SOUNDS,
         Row::Exit => tray::CMD_EXIT,
         Row::Section(_) => return,
     };
@@ -543,6 +577,7 @@ struct Fonts {
 
 impl Fonts {
     unsafe fn new(dpi: i32) -> Fonts {
+        crate::win::load_fonts();
         let make = |size: i32, weight: i32, face: PCWSTR| {
             CreateFontW(-px(size, dpi), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET.0 as u32,
                 OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, face)
@@ -687,6 +722,26 @@ unsafe fn draw_text(dc: HDC, width: i32, p: &Panel, c: &Palette) {
                     let count = RECT { left: right, top, right: width - v(PAD), bottom };
                     text(dc, fonts.body, &format!("{}  ›", userwords::count()), count, c.muted, DT_RIGHT);
                 }
+                Row::AcceptKeys => {
+                    let right = width - v(PAD) - v(66) - v(8);
+                    let middle = top + (bottom - top) / 2;
+                    let upper = RECT { left, top: top + v(3), right, bottom: middle + v(1) };
+                    let lower = RECT { left, top: middle, right, bottom: bottom - v(3) };
+                    text(dc, fonts.body, "Accept key", upper, c.text, DT_LEFT);
+                    text(dc, fonts.small, "Keys that insert a suggestion", lower, c.muted, DT_LEFT);
+                    let summary = RECT { left: right, top, right: width - v(PAD), bottom };
+                    text(dc, fonts.small, &format!("{}  ›", accept_keys_summary(&tray::accept_keys())), summary, c.muted, DT_RIGHT);
+                }
+                Row::Sounds => {
+                    let right = width - v(PAD) - v(66) - v(8);
+                    let middle = top + (bottom - top) / 2;
+                    let upper = RECT { left, top: top + v(3), right, bottom: middle + v(1) };
+                    let lower = RECT { left, top: middle, right, bottom: bottom - v(3) };
+                    text(dc, fonts.body, "Sounds", upper, c.text, DT_LEFT);
+                    text(dc, fonts.small, "None, default, or custom file", lower, c.muted, DT_LEFT);
+                    let summary = RECT { left: right, top, right: width - v(PAD), bottom };
+                    text(dc, fonts.small, &format!("{}  ›", sounds_summary(&tray::sounds())), summary, c.muted, DT_RIGHT);
+                }
                 Row::Exit => {
                     let r = RECT { left, top, right: width - v(PAD), bottom };
                     text(dc, fonts.body, "Exit TypeFlow", r, c.text, DT_LEFT);
@@ -782,6 +837,7 @@ mod tests {
         }).collect();
         assert!(commands.contains(&tray::CMD_AUTOCORRECT_EN));
         assert!(commands.contains(&tray::CMD_AUTOCORRECT_FA));
+        assert!(commands.contains(&tray::CMD_AUTOCORRECT_AUTO));
     }
 
     #[test]
@@ -795,10 +851,40 @@ mod tests {
     #[test]
     fn keyboard_focus_skips_sections_and_wraps() {
         assert_eq!(next_focus(None, true), Some(1));
-        assert_eq!(next_focus(Some(5), true), Some(7));
+        assert_eq!(next_focus(Some(4), true), Some(6));
         assert_eq!(next_focus(Some(12), true), Some(14));
-        assert_eq!(next_focus(Some(15), true), Some(1));
-        assert_eq!(next_focus(Some(1), false), Some(15));
+        assert_eq!(next_focus(Some(17), true), Some(1));
+        assert_eq!(next_focus(Some(1), false), Some(17));
+    }
+
+    #[test]
+    fn accept_keys_summary_reflects_configured_keys() {
+        assert_eq!(accept_keys_summary(&[]), "None");
+        assert_eq!(accept_keys_summary(&[AcceptKey::key(0x09)]), "Tab");
+        assert_eq!(accept_keys_summary(&crate::settings::default_accept_keys()), "2 keys");
+    }
+
+    #[test]
+    fn sounds_summary_reflects_category_choices() {
+        assert_eq!(sounds_summary(&SoundSettings::default()), "Default");
+        assert_eq!(
+            sounds_summary(&SoundSettings {
+                layout: SoundChoice::None,
+                auto_fix: SoundChoice::None,
+                typo: SoundChoice::None,
+                auto_correct: SoundChoice::None,
+                field: SoundChoice::None,
+            }),
+            "Off"
+        );
+        assert_eq!(
+            sounds_summary(&SoundSettings { layout: SoundChoice::None, ..SoundSettings::default() }),
+            "4 of 5"
+        );
+        assert_eq!(
+            sounds_summary(&SoundSettings { layout: SoundChoice::Custom("a.wav".into()), ..SoundSettings::default() }),
+            "Custom"
+        );
     }
 
     #[test]
