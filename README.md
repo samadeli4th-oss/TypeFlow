@@ -130,12 +130,6 @@ A wrong-layout hint always comes first. URLs, emails, numbers, ALL CAPS, mixedCa
 capitalized names in mid-sentence are left alone, and colloquial Persian such as `میخوام` counts as
 correct.
 
-TypeFlow only sees the keys you type, never the text already in a field. After a click, a window or
-field switch, the arrow keys, <kbd>Home</kbd>, <kbd>End</kbd>, <kbd>Tab</kbd>, <kbd>Delete</kbd>, a
-shortcut such as <kbd>Ctrl</kbd>+<kbd>V</kbd>, or <kbd>Backspace</kbd> past what you just typed, the
-cursor may be in the middle of a word, so neither hints nor auto-correct look at the next word. They
-start again after the next <kbd>Space</kbd>, or right away after <kbd>Enter</kbd>.
-
 ### Custom words
 
 Open **Custom words** in the TypeFlow window, or **Add word…** in the tray menu. Choose English or
@@ -174,8 +168,8 @@ recognizes `password`, `number`, and `tel` inputs. Browsers don't report fields 
 with `inputmode="numeric"`, so those count as ordinary text, but digits are never recorded anywhere.
 
 TypeFlow doesn't read keys in these fields, in terminals, or in controls it can't identify, so hints
-and auto-correct don't appear there. Right after focus moves, it waits to confirm the new field, and
-the first word typed there isn't checked, since the cursor may be in the middle of a word.
+and auto-correct don't appear there. Right after focus moves, it waits to confirm the new field, so
+the first word typed immediately afterwards may not be checked.
 
 ### Tray icon
 

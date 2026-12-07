@@ -204,8 +204,7 @@ struct State {
     last_fix: Option<(Lang, Instant)>,
     /// The focused control, to notice focus moving inside a window.
     control: isize,
-    /// The start of the current word wasn't seen (keys went unrecorded, or the
-    /// caret may have moved into existing text): leave it alone until Space.
+    /// Keys of the current word went unrecorded: leave it alone until Space.
     skip_word: bool,
     /// The suggestion list, while it is showing.
     spell: Option<SpellChoice>,
@@ -507,16 +506,8 @@ fn with_leading_punct(run: &[Key], mut start: usize) -> usize {
 
 // --------------------------------------------------------------------- hooks ---
 impl State {
-    /// Starts over at a known word start, such as a new line after Enter.
     fn reset(&mut self) {
         self.skip_word = false;
-        self.forget_text();
-    }
-
-    /// Starts over with the caret somewhere TypeFlow can't see: it may be in
-    /// the middle of a word, so the next word is not judged or corrected.
-    fn lose_place(&mut self) {
-        self.skip_word = true;
         self.forget_text();
     }
 
@@ -582,7 +573,7 @@ impl State {
             if !fields::is_safe_for(hwnd.0 as isize, control) {
                 fields::poke();
             }
-            self.lose_place();
+            self.reset();
         }
         if panel::is_panel(hwnd) || words::owns(hwnd) || sounds::owns(hwnd) || acceptkeys::owns(hwnd) {
             self.tap_mod = None;
@@ -661,7 +652,7 @@ impl State {
             } else {
                 fields::poke(); // any other shortcut can move focus
             }
-            self.lose_place(); // shortcuts (Ctrl+V, Alt+Tab...) make our copy of the text unreliable
+            self.reset(); // shortcuts (Ctrl+V, Alt+Tab...) make our copy of the text unreliable
             return false;
         }
 
@@ -685,8 +676,7 @@ impl State {
         }
         // part of this word went unrecorded, so it can't be judged or retyped
         if self.skip_word {
-            // Shift+Space can be a Persian half-space, which joins a word
-            if vk == 0x20 && !mods.shift {
+            if vk == 0x20 {
                 self.skip_word = false;
                 return false;
             }
@@ -697,10 +687,7 @@ impl State {
 
         match vk {
             0x08 /* Backspace */ => {
-                if self.run.pop().is_none() {
-                    // deleting into text that was there before: the caret may be mid-word
-                    self.skip_word = true;
-                }
+                self.run.pop();
                 self.spell_barrier = self.spell_barrier.min(self.run.len());
                 self.seq += 1;
                 return false;
@@ -727,11 +714,7 @@ impl State {
             if vk == VK_TAB_CODE || vk == VK_RETURN.0 as u32 {
                 fields::poke(); // these often move focus to the next field
             }
-            if vk == VK_RETURN.0 as u32 {
-                self.reset(); // a new line starts a new word
-            } else {
-                self.lose_place(); // arrows, Tab, Home, Delete, or a third layout
-            }
+            self.reset(); // arrows, Enter, Tab, Home, or a third layout
             return false;
         };
 
@@ -749,7 +732,7 @@ impl State {
             fa = mapping::en_to_fa(&en);
         }
         if en.is_empty() || fa.is_empty() {
-            self.lose_place();
+            self.reset();
             return false;
         }
         let is_sep = {
@@ -805,7 +788,7 @@ impl State {
     fn on_click(&mut self, pt: POINT) {
         self.tap_mod = None; // Ctrl+click is not a tap
         if !self.on_own_popup(pt) {
-            self.lose_place(); // the caret may now be inside a word
+            self.reset();
         }
     }
 
@@ -1915,8 +1898,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_APP_FIELD => {
             if wparam.0 & fields::FLAG_MOVED != 0 {
-                // the caret may be inside a word in the new field
-                with_state(|s| s.skip_word = true);
+                // a word cut off by the move can't be judged or retyped
+                with_state(|s| s.skip_word = s.run.last().is_some_and(|k| !k.is_sep()));
                 wipe_text(window);
             } else if !fields::is_safe() {
                 wipe_text(window);
@@ -2155,8 +2138,7 @@ mod tests {
         press(&mut st, KEY_A);
         fields::set_safe_for_test(None);
         assert_eq!(fields::pokes_for_test(), before, "must not withdraw a valid confirmation");
-        // the caret may be mid-word in the new field: the first word is left alone
-        assert!(st.run.is_empty() && st.skip_word);
+        assert_eq!(st.run.len(), 1);
     }
 
     #[test]
@@ -2209,69 +2191,6 @@ mod tests {
         press(&mut st, KEY_A);
         fields::set_safe_for_test(None);
         assert!(st.run.is_empty() && st.auto_fix.is_none());
-    }
-
-    /// Types the keys of `KEY_A` `n` times then Space; returns how many were recorded.
-    fn word_then_space(st: &mut State, n: usize) -> usize {
-        for _ in 0..n {
-            press(st, KEY_A);
-        }
-        let recorded = st.run.len();
-        press(st, KEY_SPACE);
-        recorded
-    }
-
-    #[test]
-    fn a_word_continued_after_a_click_is_left_alone() {
-        fields::set_safe_for_test(Some(true));
-        let mut st = settled();
-        st.on_click(POINT { x: 500, y: 20 });
-        assert_eq!(word_then_space(&mut st, 3), 0, "the end of a word whose start wasn't seen");
-        assert!(st.run.is_empty() && !st.skip_word);
-        assert_eq!(word_then_space(&mut st, 3), 3, "the next word is checked as usual");
-        fields::set_safe_for_test(None);
-    }
-
-    #[test]
-    fn moving_the_caret_skips_the_next_word_but_enter_does_not() {
-        fields::set_safe_for_test(Some(true));
-        let none = Modifiers::default();
-        for (vk, scan) in [(VK_LEFT.0 as u32, 0x4B), (VK_HOME.0 as u32, 0x47), (VK_DELETE.0 as u32, 0x53)] {
-            let mut st = settled();
-            st.on_key_with_mods(vk, scan, none);
-            assert_eq!(word_then_space(&mut st, 2), 0, "{vk:#x}");
-        }
-        let mut st = settled();
-        st.on_key_with_mods(VK_RETURN.0 as u32, 0x1C, none);
-        assert_eq!(word_then_space(&mut st, 2), 2);
-        // a shortcut such as Ctrl+V may leave the caret mid-word too
-        let mut st = settled();
-        st.on_key_with_mods(0x56, 0x2F, Modifiers { ctrl: true, ..none });
-        assert_eq!(word_then_space(&mut st, 2), 0);
-        fields::set_safe_for_test(None);
-    }
-
-    #[test]
-    fn backspacing_into_unseen_text_skips_the_word() {
-        fields::set_safe_for_test(Some(true));
-        let none = Modifiers::default();
-        let mut st = settled();
-        press(&mut st, KEY_A);
-        st.on_key_with_mods(0x08, 0x0E, none); // deletes our own key: still a known start
-        assert!(!st.skip_word);
-        st.on_key_with_mods(0x08, 0x0E, none); // deletes text that was already there
-        assert_eq!(word_then_space(&mut st, 2), 0);
-        fields::set_safe_for_test(None);
-    }
-
-    #[test]
-    fn a_half_space_does_not_end_an_unseen_word() {
-        fields::set_safe_for_test(Some(true));
-        let mut st = settled();
-        st.skip_word = true;
-        st.on_key_with_mods(0x20, 0x39, Modifiers { shift: true, ..Modifiers::default() });
-        assert!(st.skip_word, "Shift+Space can join two halves of a Persian word");
-        fields::set_safe_for_test(None);
     }
 
     #[test]
