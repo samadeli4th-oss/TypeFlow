@@ -524,8 +524,15 @@ impl Settings {
     }
 }
 
+#[cfg(not(test))]
 fn settings_file(app_folder: &str) -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join(app_folder).join("settings.ini"))
+}
+
+/// Tests never touch the real settings in %APPDATA%.
+#[cfg(test)]
+fn settings_file(app_folder: &str) -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(format!("typeflow-test-{}", std::process::id())).join(app_folder).join("settings.ini"))
 }
 
 fn path() -> Option<PathBuf> {

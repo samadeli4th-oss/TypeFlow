@@ -36,6 +36,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TYPEFLOW_EXE");
     embed_resources("../assets/icons/typeflow.ico", Some(MANIFEST));
 
+    // DLLs this exe imports are loaded from System32 only, never from the
+    // folder setup runs in (MSVC linker; main() also calls SetDefaultDllDirectories).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
+
     let app = std::env::var("TYPEFLOW_EXE").unwrap_or_else(|_| "../target/release/typeflow.exe".into());
     println!("cargo:rerun-if-changed={app}");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("typeflow.exe");

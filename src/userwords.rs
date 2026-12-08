@@ -242,8 +242,15 @@ pub fn forget_rejections() {
     WORDS.with(|w| w.borrow_mut().rejected.clear());
 }
 
+#[cfg(not(test))]
 fn path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("TypeFlow").join("words.txt"))
+}
+
+/// Tests never touch the real list in %APPDATA%.
+#[cfg(test)]
+fn path() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(format!("typeflow-test-{}", std::process::id())).join("words.txt"))
 }
 
 pub fn load() {
@@ -271,6 +278,12 @@ pub fn save() -> bool {
 #[cfg(test)]
 pub fn clear_for_test() {
     WORDS.with(|w| *w.borrow_mut() = UserWords::default());
+}
+
+/// How many words have a rejection count.
+#[cfg(test)]
+pub fn rejections_for_test() -> usize {
+    WORDS.with(|w| w.borrow().rejected.len())
 }
 
 #[cfg(test)]
