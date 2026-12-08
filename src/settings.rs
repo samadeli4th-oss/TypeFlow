@@ -186,7 +186,18 @@ impl AcceptKey {
         {
             return Err("Add Ctrl or Alt for a typing key, or pick a non-typing key");
         }
+        if self.is_editing_shortcut() {
+            return Err("That key is used for editing text");
+        }
         Ok(())
+    }
+
+    /// Enter, and Ctrl+A/C/V/X/Y/Z (with or without Shift): while a popup is
+    /// open an accept key is swallowed, which would lose a paste, a new line or an undo.
+    fn is_editing_shortcut(self) -> bool {
+        let plain = !(self.ctrl || self.alt || self.shift || self.win);
+        let ctrl_only = self.ctrl && !self.alt && !self.win;
+        (self.vk == 0x0D && plain) || (ctrl_only && matches!(self.vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5A))
     }
 
     pub fn label(self) -> String {
@@ -288,7 +299,8 @@ fn vk_label(vk: u32) -> String {
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         0xBA => ";".into(),
         0xBB => "=".into(),
-        0xBC => ",".into(),
+        // not "," : accept keys are saved as a comma-separated list
+        0xBC => "Comma".into(),
         0xBD => "-".into(),
         0xBE => ".".into(),
         0xBF => "/".into(),
@@ -324,7 +336,7 @@ fn parse_vk(text: &str) -> Option<u32> {
         "apps" | "menu" => 0x5D,
         ";" => 0xBA,
         "=" => 0xBB,
-        "," => 0xBC,
+        "," | "comma" => 0xBC,
         "-" => 0xBD,
         "." => 0xBE,
         "/" => 0xBF,
@@ -791,5 +803,27 @@ mod tests {
                 AcceptKey::key(0x71),
             ]
         );
+    }
+
+    #[test]
+    fn a_comma_key_survives_saving() {
+        let ctrl_comma = AcceptKey { ctrl: true, alt: false, shift: false, win: false, vk: 0xBC };
+        assert_eq!(ctrl_comma.label(), "Ctrl+Comma");
+        let saved = Settings { accept_keys: vec![ctrl_comma, AcceptKey::key(0x09)], ..Settings::default() };
+        assert_eq!(Settings::parse(&saved.to_text()).accept_keys, saved.accept_keys);
+        assert_eq!(AcceptKey::parse("Ctrl+,"), Some(ctrl_comma), "the old spelling still reads");
+    }
+
+    #[test]
+    fn editing_shortcuts_are_refused_as_accept_keys() {
+        let ctrl = |vk| AcceptKey { ctrl: true, alt: false, shift: false, win: false, vk };
+        for vk in [0x41, 0x43, 0x56, 0x58, 0x59, 0x5A] {
+            assert!(ctrl(vk).validate().is_err(), "Ctrl+{}", vk as u8 as char);
+            assert!(AcceptKey { shift: true, ..ctrl(vk) }.validate().is_err());
+        }
+        assert!(AcceptKey::key(0x0D).validate().is_err(), "Enter");
+        assert!(AcceptKey { alt: true, ..AcceptKey::key(0x0D) }.validate().is_ok(), "Alt+Enter");
+        assert!(ctrl(0x42).validate().is_ok(), "Ctrl+B");
+        assert!(AcceptKey { alt: true, ..ctrl(0x56) }.validate().is_ok(), "Ctrl+Alt+V");
     }
 }

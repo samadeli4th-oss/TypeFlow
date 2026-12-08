@@ -16,6 +16,7 @@ use crate::panel::{palette, Canvas};
 use crate::spell::Suggestion;
 use crate::theme::{self, Theme};
 use crate::win::{place_bubble, WM_APP_SPELL_HOVER, WM_APP_SPELL_PICK};
+use crate::ui::{px};
 
 // Sizes are at 96 DPI.
 const ROW: i32 = 30;
@@ -27,10 +28,6 @@ const PERCENT: i32 = 42;
 const MIN_WIDTH: i32 = 160;
 const MAX_WIDTH: i32 = 340;
 const ADD_LABEL: &str = "Add to dictionary";
-
-fn px(v: i32, dpi: i32) -> i32 {
-    v * dpi / 96
-}
 
 fn row_top(index: usize, count: usize, dpi: i32) -> i32 {
     let base = px(V_PAD, dpi) + px(ROW, dpi) * index.min(count) as i32;

@@ -282,3 +282,17 @@ The installer is to become a standard Inno Setup wizard that asks whether to ins
 | L6 | The spelling thread takes everything waiting in its queue at once and checks only the newest word (older answers were already ignored). |
 | L13 | Only the languages with auto-correct on get the full typo index. The other language keeps a light index (its sorted word list, no deletion table), used only to see whether a word was typed in the wrong layout; it finds one-edit words by trying each edit, with the same results (tested). Turning a language on upgrades its index. Not done: sharing one parsed table between `detect.rs` and `spell.rs`, since the two keep different data. The memory saved was not measured. |
 | L23 | The field watcher posts `WM_APP_FIELD` only when something changed (field entered or moved, safe turned on or off). Polling stays at 100 ms (decision 6). |
+
+### Phase 4 (done)
+
+| Finding | What changed |
+|---|---|
+| L12 | One rule for the punctuation around a word (`mapping::is_word_edge` / `trim_word`) and one comparison key (`mapping::word_key`), used by the layout check, spelling, learning and the custom words list. A word learned from `.foo` is now found when `.foo` is typed again (tested). |
+| L10 | Spelling only flags words that "Add to dictionary" can add (no more silent refusals for words with several apostrophes or over 32 letters). |
+| L5 | The comma key is saved as `Comma`, so `Ctrl+Comma` survives a restart; `Ctrl+,` is still read. |
+| L9 | Enter and Ctrl+A/C/V/X/Y/Z (with or without Shift) are refused as accept keys. |
+| L8 | Keys the Accept keys window doesn't use go to `DefWindowProc`, so Alt+F4, Alt+Space and F10 work there. |
+| L20 | New `ui.rs` holds the helpers the windows had copied (`px`, `handle`, `inside`, `client_size`, plus `fit_dpi`, `dpi_at`, `set_window_icons`). Clippy is clean (`cargo clippy --all-targets`). `Verdict.replacement/target` are kept: the detection tests check them. A larger shared drawing module was not attempted, since each window's fonts and layout differ. |
+| L4 | The hint bubble's fonts follow the DPI of the monitor the caret is on. The Custom words and Sounds windows size their icons for their own DPI, set them again on a DPI change, and destroy the icons they replace. The tray icon stays at the system DPI, which is what the taskbar uses. |
+| L18 | The Sounds window shrinks its scale until it fits the work area (shared `fit_dpi`, as the panel does), and ignores the DPI change its own positioning causes. |
+| L19 | Done in Phase 1. |

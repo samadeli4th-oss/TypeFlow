@@ -5,7 +5,7 @@
 //! Drawn like the TypeFlow window (panel.rs) and Custom words window (words.rs),
 //! following Windows light/dark mode, accent color, and per-monitor DPI.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Read;
@@ -29,6 +29,7 @@ use crate::panel::{self, palette, text, Canvas, Palette};
 use crate::settings::{self, SoundChoice, SoundKind};
 use crate::theme::Theme;
 use crate::tray;
+use crate::ui::{px, handle, inside, client_size};
 
 // Sizes are at 96 DPI.
 const WIDTH: i32 = 420;
@@ -45,10 +46,6 @@ const STATUS_H: i32 = 22;
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-
-fn px(v: i32, dpi: i32) -> i32 {
-    v * dpi / 96
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -137,6 +134,8 @@ struct Fonts {
 }
 
 thread_local! {
+    /// `show` is moving the window: the DPI change it may cause is already handled.
+    static POSITIONING: Cell<bool> = const { Cell::new(false) };
     static VIEW: RefCell<View> = const { RefCell::new(View {
         hwnd: 0,
         dpi: 96,
@@ -153,10 +152,6 @@ thread_local! {
 
 fn view<R>(f: impl FnOnce(&mut View) -> R) -> R {
     VIEW.with(|v| f(&mut v.borrow_mut()))
-}
-
-fn handle(raw: isize) -> HWND {
-    HWND(raw as *mut c_void)
 }
 
 fn with_fonts<R>(dpi: i32, f: impl FnOnce(&Fonts) -> R) -> R {
@@ -245,10 +240,6 @@ fn layout(w: i32, dpi: i32) -> Layout {
     Layout { cards, status }
 }
 
-fn inside(r: &RECT, x: i32, y: i32) -> bool {
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
-}
-
 fn hit_at(x: i32, y: i32, w: i32, dpi: i32) -> Option<Hit> {
     let l = layout(w, dpi);
     for (i, card) in l.cards.iter().enumerate() {
@@ -280,12 +271,6 @@ fn next_focus(current: Option<Hit>, forward: bool) -> Hit {
     }
 }
 
-fn client_size(window: HWND) -> (i32, i32) {
-    let mut r = RECT::default();
-    let _ = unsafe { GetClientRect(window, &mut r) };
-    (r.right, r.bottom)
-}
-
 // ---------------------------------------------------------------- public API ---
 
 /// True if `window` is this window, so the keyboard hook leaves it alone.
@@ -310,7 +295,14 @@ pub fn show() {
         }
         let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        let dpi = dpi_x as i32;
+        let work = info.rcWork;
+        let framed_height = |dpi: i32| {
+            let mut frame = RECT { left: 0, top: 0, right: px(WIDTH, dpi), bottom: px(HEIGHT, dpi) };
+            let _ = AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE(0), dpi as u32);
+            frame.bottom - frame.top
+        };
+        // a small screen at a high scale: draw a little smaller rather than cut off a card
+        let dpi = crate::ui::fit_dpi(dpi_x as i32, |d| framed_height(d) <= work.bottom - work.top);
         let theme = Theme::current();
         crate::theme::apply(window, &theme);
         view(|v| {
@@ -325,12 +317,13 @@ pub fn show() {
         });
         let mut frame = RECT { left: 0, top: 0, right: px(WIDTH, dpi), bottom: px(HEIGHT, dpi) };
         let _ = AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE(0), dpi as u32);
-        let work = info.rcWork;
         let width = (frame.right - frame.left).min(work.right - work.left);
         let height = (frame.bottom - frame.top).min(work.bottom - work.top);
         let x = work.left + (work.right - work.left - width) / 2;
         let y = work.top + (work.bottom - work.top - height) / 2;
+        POSITIONING.with(|p| p.set(true));
         let _ = SetWindowPos(window, HWND_TOP, x, y, width, height, SWP_SHOWWINDOW);
+        POSITIONING.with(|p| p.set(false));
         let _ = InvalidateRect(window, None, false);
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(window);
@@ -369,10 +362,7 @@ fn ensure_window() -> Option<HWND> {
             None, None, instance, None,
         )
         .ok()?;
-        for (kind, size) in [(ICON_SMALL as usize, GetSystemMetrics(SM_CXSMICON)), (ICON_BIG as usize, GetSystemMetrics(SM_CXICON))] {
-            let icon = tray::icon_of_size(true, size);
-            SendMessageW(window, WM_SETICON, WPARAM(kind), LPARAM(icon.0 as isize));
-        }
+        crate::ui::set_window_icons(window);
         view(|v| v.hwnd = window.0 as isize);
         Some(window)
     }
@@ -564,6 +554,10 @@ unsafe extern "system" fn sounds_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             _ => {}
         },
         WM_DPICHANGED => {
+            crate::ui::set_window_icons(window);
+            if POSITIONING.with(Cell::get) {
+                return LRESULT(0); // `show` already sized it for this monitor
+            }
             view(|v| v.dpi = (wparam.0 & 0xFFFF) as i32);
             let r = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);

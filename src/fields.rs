@@ -278,12 +278,11 @@ fn classify_uia(u: &UiaFacts) -> Field {
         _ => None,
     };
     let role = u.control_type.map(|ct| {
-        if ct == UIA_EditControlTypeId && u.is_read_only != Some(true) {
-            ROLE_TEXT
-        } else if ct == UIA_ComboBoxControlTypeId
+        let editable_box = ct == UIA_EditControlTypeId && u.is_read_only != Some(true);
+        let editable_combo = ct == UIA_ComboBoxControlTypeId
             && u.is_value_available == Some(true)
-            && u.is_read_only == Some(false)
-        {
+            && u.is_read_only == Some(false);
+        if editable_box || editable_combo {
             ROLE_TEXT
         } else if ct == UIA_SpinnerControlTypeId {
             ROLE_SPIN_BUTTON

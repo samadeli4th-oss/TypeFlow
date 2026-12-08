@@ -31,10 +31,9 @@ pub fn read_text(path: &Path) -> io::Result<Option<String>> {
 
 fn decode(bytes: &[u8]) -> io::Result<String> {
     let utf16 = |be: bool| {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
-            .collect();
+        let (pairs, _) = bytes[2..].as_chunks::<2>();
+        let units: Vec<u16> =
+            pairs.iter().map(|&pair| if be { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) }).collect();
         String::from_utf16(&units).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     };
     match bytes {

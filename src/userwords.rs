@@ -56,10 +56,10 @@ fn parse_word(lang: Lang, input: &str) -> Result<(String, String), WordError> {
         return Err(WordError::WrongLanguage);
     }
     let (shown, key) = match lang {
-        Lang::En => (word.to_string(), word.to_lowercase()),
+        Lang::En => (word.to_string(), crate::mapping::word_key(lang, word)),
         Lang::Fa => {
             let shown = normalize_fa(word);
-            let key = shown.replace(ZWNJ, "");
+            let key = crate::mapping::word_key(lang, &shown);
             (shown, key)
         }
     };
@@ -84,10 +84,7 @@ fn parse_word(lang: Lang, input: &str) -> Result<(String, String), WordError> {
 /// symbols or mixed case is skipped, because it could be a password typed into
 /// a field Windows doesn't report as one.
 fn learnable(lang: Lang, typed: &str) -> Option<(String, String)> {
-    let word = match lang {
-        Lang::En => typed.trim_matches(|c| ".,!?:\"(".contains(c)),
-        Lang::Fa => typed.trim_matches(|c| ".،؛:!؟?«»()[]-_/\\\"'".contains(c)),
-    };
+    let word = crate::mapping::trim_word(typed);
     if word.chars().skip(1).any(char::is_uppercase) {
         return None;
     }
@@ -229,6 +226,12 @@ thread_local! {
 }
 
 /// `key` as cleaned by detect.rs.
+/// The custom words list would take `word`: spelling only flags words that
+/// "Add to dictionary" can then add.
+pub fn can_add(lang: Lang, word: &str) -> bool {
+    parse_word(lang, word).is_ok()
+}
+
 pub fn contains(lang: Lang, key: &str) -> bool {
     !key.is_empty() && WORDS.with(|w| w.borrow().map(lang).contains_key(key))
 }
@@ -404,6 +407,21 @@ mod tests {
             w.reject(Lang::En, typed);
         }
         assert_eq!(w.en["marmonix"].word, "marmonix");
+    }
+
+    #[test]
+    fn a_learned_word_is_stored_under_the_key_the_layout_check_looks_up() {
+        for (lang, typed) in [
+            (Lang::En, ".foozle"),
+            (Lang::En, "(foozle)"),
+            (Lang::En, "foozle'"),
+            (Lang::En, "\"foozle!\""),
+            (Lang::Fa, "«کتابک»"),
+            (Lang::Fa, "کتابک؟"),
+        ] {
+            let (_, key) = learnable(lang, typed).unwrap_or_else(|| panic!("{typed} is learnable"));
+            assert_eq!(key, detect::lookup_key(lang, typed), "{typed}");
+        }
     }
 
     #[test]

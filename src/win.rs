@@ -263,6 +263,8 @@ thread_local! {
     /// What the bubble paints: (suggestion, is_persian).
     static BUBBLE_TEXT: RefCell<(String, bool, theme::Theme)> = const { RefCell::new((String::new(), false, theme::Theme::DEFAULT)) };
     static FONTS: RefCell<Option<Fonts>> = const { RefCell::new(None) };
+    /// DPI of the monitor the bubble is shown on.
+    static BUBBLE_DPI: std::cell::Cell<i32> = const { std::cell::Cell::new(96) };
     /// The hidden window that owns the tray icon.
     static TRAY_WINDOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1048,7 +1050,7 @@ impl State {
         let intact = c.generation == self.generation
             && c.end <= self.run.len()
             && self.text_of(c.start, c.end) == c.word
-            && self.run.get(c.end).map_or(true, Key::is_sep);
+            && self.run.get(c.end).is_none_or(Key::is_sep);
         if !intact || (typed_on && self.run[c.end..].iter().all(Key::is_sep)) {
             return None;
         }
@@ -1088,10 +1090,10 @@ impl State {
         }
         let chars: Vec<char> = keys.iter().filter_map(|k| k.text(lang).chars().next()).collect();
         let (mut a, mut b) = (0, chars.len());
-        while a < b && "\"'([{«“‘".contains(chars[a]) {
+        while a < b && mapping::is_word_edge(chars[a]) {
             a += 1;
         }
-        while b > a && "\"')]}»”’.,!?:;،؛؟…".contains(chars[b - 1]) {
+        while b > a && mapping::is_word_edge(chars[b - 1]) {
             b -= 1;
         }
         let word = &chars[a..b];
@@ -1112,7 +1114,7 @@ impl State {
                 if word[0].is_ascii_uppercase() {
                     let before = self.run[..token_start].iter().rev().find(|k| !k.is_space());
                     let sentence_start =
-                        before.map_or(true, |k| k.text(k.lang).chars().last().is_some_and(|c| ".!?؟:".contains(c)));
+                        before.is_none_or(|k| k.text(k.lang).chars().last().is_some_and(|c| ".!?؟:".contains(c)));
                     if !sentence_start {
                         return None;
                     }
@@ -1124,13 +1126,17 @@ impl State {
                 }
             }
         }
+        let word: String = word.iter().collect();
+        if !userwords::can_add(lang, &word) {
+            return None; // e.g. several apostrophes, or over 32 letters
+        }
         let other: String = keys[a..b].iter().map(|k| k.text(lang.other())).collect();
         let target = SpellTarget {
             start: token_start + a,
             end: token_start + b,
             generation: self.generation,
             lang,
-            word: word.iter().collect(),
+            word,
         };
         Some((target, other))
     }
@@ -1341,11 +1347,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 if with_state(|s| s.on_key(k.vkCode, k.scanCode)) == Some(true) {
                     return LRESULT(1);
                 }
-            } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                if with_state(|s| s.on_key_up(k.vkCode)) == Some(true) {
+            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && with_state(|s| s.on_key_up(k.vkCode)) == Some(true) {
                     return LRESULT(1);
                 }
-            }
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -1501,9 +1505,10 @@ static FONTS_LOADED: std::sync::Once = std::sync::Once::new();
 pub(crate) fn load_fonts() {
     FONTS_LOADED.call_once(|| {
         for data in FONT_FILES {
+            // Windows writes the font count here, though the binding says `*const`
             let mut count = 0u32;
             unsafe {
-                AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &mut count);
+                AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &raw mut count);
             }
         }
     });
@@ -1591,12 +1596,20 @@ fn play_bytes(sound: &'static [u8]) {
     }
 }
 
+/// The bubble's fonts at the DPI of the monitor it's on (`BUBBLE_DPI`),
+/// made again when it moves to a monitor with another scale.
 fn with_fonts<R>(f: impl FnOnce(&Fonts) -> R) -> R {
+    let dpi = BUBBLE_DPI.with(std::cell::Cell::get);
     FONTS.with(|cell| {
         let mut slot = cell.borrow_mut();
+        if let Some(old) = slot.take_if(|fonts| fonts.dpi != dpi) {
+            unsafe {
+                let _ = DeleteObject(old.fa);
+                let _ = DeleteObject(old.en);
+            }
+        }
         let fonts = slot.get_or_insert_with(|| unsafe {
             load_fonts();
-            let dpi = GetDpiForSystem() as i32;
             // ClearType: the bubble is solid, so sub-pixel text is fine
             let make = |px: i32, face: PCWSTR| {
                 CreateFontW(-(px * dpi / 96), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32,
@@ -1639,11 +1652,12 @@ fn show_bubble(window: HWND, text: &str, target: Lang, start: usize, candidate: 
     BUBBLE_TEXT.with(|b| *b.borrow_mut() = (text.to_string(), rtl, theme));
     theme::apply(window, &theme);
     unsafe {
-        let (width, height) = bubble_size(text, rtl);
         // A growing bubble keeps the caret position it first appeared at, so
         // it doesn't jump around; only its size changes.
         let existing = with_state(|s| s.bubble.as_ref().map(|b| b.caret)).flatten();
         let caret = existing.unwrap_or_else(caret_rect);
+        BUBBLE_DPI.with(|d| d.set(crate::ui::dpi_at(POINT { x: caret.left, y: caret.bottom })));
+        let (width, height) = bubble_size(text, rtl);
         // the text on screen is in the layout that was typed, i.e. not `target`
         let rtl_text = target == Lang::En;
         let (x, y) = place_bubble(caret, width, height, work_area(caret), rtl_text);
@@ -2078,7 +2092,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
                 return LRESULT(0);
             }
             let action = with_state(|s| {
-                let finished = s.run.last().map_or(true, |k| k.is_sep());
+                let finished = s.run.last().is_none_or(|k| k.is_sep());
                 if finished || !tray::get(&tray::ENABLED) || !fields::is_safe() {
                     Action::None
                 } else {
@@ -2637,6 +2651,13 @@ mod tests {
         assert_eq!(spell_word("i recieve ").as_deref(), Some("recieve"));
         assert_eq!(spell_word("Recieve ").as_deref(), Some("Recieve"));
         assert_eq!(spell_word("done. Recieve ").as_deref(), Some("Recieve"));
+    }
+
+    #[test]
+    fn spelling_skips_words_that_could_not_be_added_to_the_dictionary() {
+        assert_eq!(spell_word("rock'n'roll "), None);
+        assert_eq!(spell_word(&format!("{} ", "a".repeat(33))), None);
+        assert_eq!(spell_word("recieve "), Some("recieve".into()));
     }
 
     #[test]

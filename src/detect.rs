@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
-use crate::mapping::{is_persian_char, normalize_fa};
+use crate::mapping::{self, is_persian_char, normalize_fa};
 use crate::userwords;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -169,7 +169,7 @@ pub fn lexicons() -> &'static (Lexicon, Lexicon) {
 // ----------------------------------------------------------------- cleaning ---
 
 fn fa_key(s: &str) -> String {
-    normalize_fa(s).replace('\u{200c}', "")
+    mapping::word_key(Lang::Fa, s)
 }
 
 /// `[a-z]+('[a-z]+)?`
@@ -183,19 +183,16 @@ pub(crate) fn is_english_word(s: &str) -> bool {
 
 /// English form used for lookup; empty if the keys can't form an English word.
 fn clean_en(s: &str) -> String {
-    let lower = s.to_lowercase();
-    let trimmed = lower
-        .trim_end_matches(|c| ".,!?:\"".contains(c))
-        .trim_start_matches(|c| "\"(".contains(c));
-    if is_english_word(trimmed) {
-        trimmed.to_string()
+    let key = mapping::word_key(Lang::En, mapping::trim_word(s));
+    if is_english_word(&key) {
+        key
     } else {
         String::new()
     }
 }
 
 fn clean_fa(s: &str) -> String {
-    fa_key(s.trim_matches(|c| ".،؛:!؟?«»()[]-_/\\\"'".contains(c)))
+    fa_key(mapping::trim_word(s))
 }
 
 /// The form a word is looked up by.

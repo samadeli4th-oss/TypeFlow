@@ -26,6 +26,7 @@ mod suggest;
 mod theme;
 #[cfg(windows)]
 mod tray;
+mod ui;
 mod userwords;
 #[cfg(windows)]
 mod win;

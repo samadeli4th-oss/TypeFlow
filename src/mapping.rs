@@ -24,6 +24,27 @@ const FA2EN_EXTRA: &[(char, char)] = &[('پ', 'm'), ('ئ', 'm'), ('ي', 'd'), ('
 
 const PERSIAN_CHARS: &str = "ابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهیآءئأؤإةيك\u{200c}";
 
+/// Punctuation that can sit around a word: quotes, brackets and sentence
+/// marks in either language. Every place that cleans a typed word (layout
+/// check, spelling, learning, custom words) trims the same set.
+pub fn is_word_edge(c: char) -> bool {
+    ".,!?:;\"'()[]{}«»“”‘’…،؛؟-_/\\".contains(c)
+}
+
+/// `word` without the punctuation around it.
+pub fn trim_word(word: &str) -> &str {
+    word.trim_matches(is_word_edge)
+}
+
+/// The form a word is compared in, once trimmed: English in lowercase,
+/// Persian normalized and without half-spaces.
+pub fn word_key(lang: crate::detect::Lang, word: &str) -> String {
+    match lang {
+        crate::detect::Lang::En => word.to_lowercase(),
+        crate::detect::Lang::Fa => normalize_fa(word).replace('\u{200c}', ""),
+    }
+}
+
 pub fn is_persian_char(c: char) -> bool {
     PERSIAN_CHARS.contains(c)
 }
