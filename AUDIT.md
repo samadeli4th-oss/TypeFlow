@@ -274,3 +274,11 @@ The installer is to become a standard Inno Setup wizard that asks whether to ins
 | L22 | Custom sounds are read once (up to 2 MB, must be a WAV) and played from memory, so a missing or broken file really falls back to the built-in sound. |
 | L24 | Confirmed: no third-party provider is registered on the test PC, but one could be. The README now says the Windows spelling service hands words to the installed spellchecker. |
 | H3, M8, L15-L17 | Closed earlier (decision 3, and the Inno Setup installer). |
+
+### Phase 3 (done)
+
+| Finding | What changed |
+|---|---|
+| L6 | The spelling thread takes everything waiting in its queue at once and checks only the newest word (older answers were already ignored). |
+| L13 | Only the languages with auto-correct on get the full typo index. The other language keeps a light index (its sorted word list, no deletion table), used only to see whether a word was typed in the wrong layout; it finds one-edit words by trying each edit, with the same results (tested). Turning a language on upgrades its index. Not done: sharing one parsed table between `detect.rs` and `spell.rs`, since the two keep different data. The memory saved was not measured. |
+| L23 | The field watcher posts `WM_APP_FIELD` only when something changed (field entered or moved, safe turned on or off). Polling stays at 100 ms (decision 6). |

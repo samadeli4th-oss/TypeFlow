@@ -1855,7 +1855,9 @@ fn sync_spell() {
         s.generation += 1;
         if on {
             let window = s.window;
-            s.spell_service.get_or_insert_with(|| spell::Service::start(window, WM_APP_SPELL)).wake();
+            s.spell_service
+                .get_or_insert_with(|| spell::Service::start(window, WM_APP_SPELL))
+                .wake(spell_enabled(Lang::En), spell_enabled(Lang::Fa));
         } else if let Some(service) = &s.spell_service {
             service.unload();
         }
@@ -1874,7 +1876,7 @@ fn warm_spell_if_enabled() {
         if s.spell_service.is_none() {
             let window = s.window;
             let service = spell::Service::start(window, WM_APP_SPELL);
-            service.wake();
+            service.wake(spell_enabled(Lang::En), spell_enabled(Lang::Fa));
             s.spell_service = Some(service);
         }
     });

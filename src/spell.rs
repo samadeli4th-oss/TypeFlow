@@ -197,12 +197,18 @@ struct Index {
     /// The best-known way to write each key (with its half-spaces).
     surface: Vec<Box<str>>,
     zipf: Vec<f32>,
-    /// (hash of a deletion, word id), sorted.
+    /// (hash of a deletion, word id), sorted. Empty in a light index.
     pairs: Vec<(u32, u32)>,
+    /// Built with `pairs`. A light index (a language whose auto-correct is
+    /// off, only asked whether keys spell one of its words) finds words one
+    /// edit away by trying each edit instead, and takes far less memory.
+    full: bool,
+    /// Every letter in the list, for those edits.
+    alphabet: Vec<char>,
 }
 
 impl Index {
-    fn build(data: &str, lang: Lang) -> Index {
+    fn build(data: &str, lang: Lang, full: bool) -> Index {
         let mut best: HashMap<String, (f32, String)> = HashMap::with_capacity(if lang == Lang::En { 70_000 } else { 32_768 });
         for line in data.lines() {
             let Some((word, zipf)) = line.trim_end_matches('\r').split_once('\t') else { continue };
@@ -216,10 +222,12 @@ impl Index {
         let mut rows: Vec<(String, (f32, String))> = best.into_iter().collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut pairs = Vec::with_capacity(rows.len() * 24);
+        let mut alphabet: Vec<char> = rows.iter().flat_map(|(key, _)| key.chars()).collect::<HashSet<_>>().into_iter().collect();
+        alphabet.sort_unstable();
+        let mut pairs = Vec::with_capacity(if full { rows.len() * 24 } else { 0 });
         let mut seen = HashSet::with_capacity(64);
         let mut chars: Vec<char> = Vec::with_capacity(32);
-        for (id, (key, _)) in rows.iter().enumerate() {
+        for (id, (key, _)) in rows.iter().enumerate().filter(|_| full) {
             chars.clear();
             chars.extend(key.chars());
             seen.clear();
@@ -235,7 +243,7 @@ impl Index {
             keys.push(key.into_boxed_str());
             surface.push(written.into_boxed_str());
         }
-        Index { lang, keys, surface, zipf, pairs }
+        Index { lang, keys, surface, zipf, pairs, full, alphabet }
     }
 
     fn zipf_of(&self, key: &str) -> f32 {
@@ -244,6 +252,9 @@ impl Index {
 
     /// Words within reach of `word`, best first.
     fn candidates(&self, word: &[char]) -> Vec<Candidate> {
+        if !self.full {
+            return self.one_edit(word);
+        }
         let limit = if word.len() < TWO_EDITS_FROM { 1 } else { MAX_EDITS };
         let mut hashes = HashSet::new();
         deletes(&word[..word.len().min(PREFIX)], MAX_EDITS, &mut hashes);
@@ -273,6 +284,42 @@ impl Index {
         found
     }
 
+    /// Words exactly one edit from `word`, best first, by trying every edit.
+    fn one_edit(&self, word: &[char]) -> Vec<Candidate> {
+        let mut tries: HashSet<String> = HashSet::new();
+        let text = |chars: &mut dyn Iterator<Item = char>| chars.collect::<String>();
+        for i in 0..word.len() {
+            tries.insert(text(&mut word[..i].iter().chain(&word[i + 1..]).copied()));
+            if i + 1 < word.len() {
+                let mut swapped = word.to_vec();
+                swapped.swap(i, i + 1);
+                tries.insert(swapped.into_iter().collect());
+            }
+        }
+        for &c in &self.alphabet {
+            for i in 0..=word.len() {
+                tries.insert(text(&mut word[..i].iter().chain([&c]).chain(&word[i..]).copied()));
+                if i < word.len() && word[i] != c {
+                    tries.insert(text(&mut word[..i].iter().chain([&c]).chain(&word[i + 1..]).copied()));
+                }
+            }
+        }
+        let mut found: Vec<Candidate> = tries
+            .iter()
+            .filter_map(|t| {
+                let id = self.keys.binary_search_by(|k| k.as_ref().cmp(t.as_str())).ok()? as u32;
+                let other: Vec<char> = t.chars().collect();
+                (edit_distance(word, &other) == 1).then(|| Candidate {
+                    id,
+                    edits: 1,
+                    score: self.zipf[id as usize] - EDIT_WEIGHT * weighted_distance(word, &other, self.lang),
+                })
+            })
+            .collect();
+        found.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+        found
+    }
+
     /// A listed word that sits within `edits` of a far more common word.
     fn has_common_neighbor(&self, zipf: f32, candidates: &[Candidate], edits: usize) -> bool {
         candidates.iter().any(|c| c.edits <= edits && self.zipf[c.id as usize] >= zipf + MUCH_MORE_COMMON)
@@ -281,16 +328,34 @@ impl Index {
 
 // -------------------------------------------------------------------- engine ---
 
+const EN_WORDS: &str = include_str!("../data/en.txt");
+const FA_WORDS: &str = include_str!("../data/fa.txt");
+
 pub struct Engine {
     en: Index,
     fa: Index,
 }
 
 impl Engine {
+    #[cfg(test)]
     pub fn build() -> Engine {
-        Engine {
-            en: Index::build(include_str!("../data/en.txt"), Lang::En),
-            fa: Index::build(include_str!("../data/fa.txt"), Lang::Fa),
+        Engine::build_for(true, true)
+    }
+
+    /// Full indexes only for the languages being corrected; the other one is
+    /// light, used only to see whether a word was typed in the wrong layout.
+    pub fn build_for(en: bool, fa: bool) -> Engine {
+        Engine { en: Index::build(EN_WORDS, Lang::En, en), fa: Index::build(FA_WORDS, Lang::Fa, fa) }
+    }
+
+    /// Makes `lang`'s index full if it was built light.
+    pub fn ensure(&mut self, lang: Lang) {
+        let (index, data) = match lang {
+            Lang::En => (&mut self.en, EN_WORDS),
+            Lang::Fa => (&mut self.fa, FA_WORDS),
+        };
+        if !index.full {
+            *index = Index::build(data, lang, true);
         }
     }
 
@@ -488,7 +553,7 @@ mod service {
     }
 
     enum Job {
-        Wake,
+        Wake { en: bool, fa: bool },
         Unload,
         Check { id: u64, lang: Lang, word: String, other: String },
     }
@@ -517,8 +582,9 @@ mod service {
             Service { jobs, replies }
         }
 
-        pub fn wake(&self) {
-            let _ = self.jobs.send(Job::Wake);
+        /// Builds the engine ahead of time, with full indexes for `en` and `fa`.
+        pub fn wake(&self, en: bool, fa: bool) {
+            let _ = self.jobs.send(Job::Wake { en, fa });
         }
 
         pub fn unload(&self) {
@@ -538,24 +604,67 @@ mod service {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let mut engine: Option<Engine> = None;
         let mut checker: Option<SystemChecker> = None;
-        for job in jobs {
-            match job {
-                Job::Wake => {
-                    engine.get_or_insert_with(Engine::build);
-                    checker.get_or_insert_with(SystemChecker::new);
-                }
-                Job::Unload => {
-                    engine = None;
-                    checker = None;
-                }
-                Job::Check { id, lang, word, other } => {
-                    let engine = engine.get_or_insert_with(Engine::build);
-                    let checker = checker.get_or_insert_with(SystemChecker::new);
-                    let suggestions = engine.suggest(lang, &word, &other, checker);
-                    if replies.send(Reply { id, suggestions }).is_ok() {
-                        let hwnd = HWND(window as *mut c_void);
-                        let _ = unsafe { PostMessageW(hwnd, message, WPARAM(0), LPARAM(0)) };
+        while let Ok(first) = jobs.recv() {
+            let batch: Vec<Job> = std::iter::once(first).chain(jobs.try_iter()).collect();
+            for job in newest_check_only(batch) {
+                run_job(job, &mut engine, &mut checker, &replies, window, message);
+            }
+        }
+    }
+
+    /// Only the newest word's answer is wanted: older checks still waiting in
+    /// the queue are dropped. Other jobs keep their order.
+    fn newest_check_only(batch: Vec<Job>) -> impl Iterator<Item = Job> {
+        let newest = batch.iter().rposition(|j| matches!(j, Job::Check { .. }));
+        batch.into_iter().enumerate().filter(move |(i, j)| !matches!(j, Job::Check { .. }) || Some(*i) == newest).map(|(_, j)| j)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_the_newest_queued_word_is_checked() {
+        let check = |id| Job::Check { id, lang: Lang::En, word: String::new(), other: String::new() };
+        let batch = vec![check(1), Job::Wake { en: true, fa: false }, check(2), Job::Unload, check(3)];
+        let kept: Vec<String> = newest_check_only(batch)
+            .map(|j| match j {
+                Job::Wake { .. } => "wake".to_string(),
+                Job::Unload => "unload".to_string(),
+                Job::Check { id, .. } => format!("check {id}"),
+            })
+            .collect();
+        assert_eq!(kept, ["wake", "unload", "check 3"]);
+        assert_eq!(newest_check_only(vec![Job::Unload]).count(), 1);
+    }
+
+    fn run_job(
+        job: Job,
+        engine: &mut Option<Engine>,
+        checker: &mut Option<SystemChecker>,
+        replies: &Sender<Reply>,
+        window: isize,
+        message: u32,
+    ) {
+        match job {
+            Job::Wake { en, fa } => {
+                let engine = engine.get_or_insert_with(|| Engine::build_for(en, fa));
+                for (lang, on) in [(Lang::En, en), (Lang::Fa, fa)] {
+                    if on {
+                        engine.ensure(lang);
                     }
+                }
+                checker.get_or_insert_with(SystemChecker::new);
+            }
+            Job::Unload => {
+                *engine = None;
+                *checker = None;
+            }
+            Job::Check { id, lang, word, other } => {
+                let engine = engine.get_or_insert_with(|| Engine::build_for(lang == Lang::En, lang == Lang::Fa));
+                engine.ensure(lang);
+                let checker = checker.get_or_insert_with(SystemChecker::new);
+                let suggestions = engine.suggest(lang, &word, &other, checker);
+                if replies.send(Reply { id, suggestions }).is_ok() {
+                    let hwnd = HWND(window as *mut c_void);
+                    let _ = unsafe { PostMessageW(hwnd, message, WPARAM(0), LPARAM(0)) };
                 }
             }
         }
@@ -662,6 +771,23 @@ mod tests {
     fn leaves_wrong_layout_typos_to_the_detector() {
         // سلام typed on the English layout with one wrong key
         assert_eq!(en("sghk"), vec![]);
+        // the same with Persian auto-correct off (a light Persian index)
+        static EN_ONLY: OnceLock<Engine> = OnceLock::new();
+        let en_only = EN_ONLY.get_or_init(|| Engine::build_for(true, false));
+        assert!(!en_only.fa.full && en_only.fa.pairs.is_empty());
+        assert_eq!(en_only.suggest(Lang::En, "sghk", &en_to_fa("sghk"), &mut NoChecker), vec![]);
+        assert_eq!(en_only.suggest(Lang::En, "recieve", &en_to_fa("recieve"), &mut NoChecker), en("recieve"));
+    }
+
+    #[test]
+    fn a_light_index_finds_the_same_one_edit_words() {
+        let light = Index::build(FA_WORDS, Lang::Fa, false);
+        for word in ["سلم", "خاهش", "ممنون", "کتب"] {
+            let chars: Vec<char> = key_of(Lang::Fa, word).chars().collect();
+            let full: Vec<u32> = engine().fa.candidates(&chars).iter().filter(|c| c.edits == 1).map(|c| c.id).collect();
+            let quick: Vec<u32> = light.one_edit(&chars).iter().map(|c| c.id).collect();
+            assert_eq!(quick, full, "{word}");
+        }
     }
 
     struct Rejects(&'static [&'static str]);

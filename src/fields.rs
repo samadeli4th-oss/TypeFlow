@@ -633,8 +633,18 @@ unsafe fn owner_of(element: &IAccessible) -> Option<HWND> {
 
 unsafe fn not_safe() {
     SAFE_EPOCH.store(0, Ordering::SeqCst);
-    LAST_SAFE.with(|s| s.set(false));
-    send(0);
+    let was_safe = LAST_SAFE.with(|s| s.replace(false));
+    if should_notify(0, false, was_safe) {
+        send(0);
+    }
+}
+
+/// The window thread only hears about a check that changed something: a
+/// field entered or left, or keys becoming safe or unsafe to read. Repeated
+/// checks of the same field (browsers are checked every tenth of a second)
+/// stay quiet. Losing safety is always reported, so text is dropped at once.
+fn should_notify(flags: usize, safe: bool, was_safe: bool) -> bool {
+    flags != 0 || safe != was_safe
 }
 
 unsafe fn send(flags: usize) {
@@ -781,7 +791,7 @@ unsafe fn publish(foreground: HWND, field: Field, key: (isize, i64), epoch: u64)
     SAFE_RETYPE.store(field.retype, Ordering::SeqCst);
     SAFE_EPOCH.store(if field.safe { epoch } else { 0 }, Ordering::SeqCst);
     let flags = if is_new { FLAG_ENTERED } else { 0 } | if moved { FLAG_MOVED } else { 0 };
-    if flags != 0 || !field.safe || !was_safe {
+    if should_notify(flags, field.safe, was_safe) {
         send(flags);
     }
 }
@@ -983,6 +993,16 @@ mod tests {
             let field = classify(&facts);
             assert!(field.number && !field.safe);
         }
+    }
+
+    #[test]
+    fn only_changes_are_reported_to_the_window_thread() {
+        assert!(should_notify(0, false, true), "became unsafe");
+        assert!(should_notify(0, true, false), "became safe");
+        assert!(should_notify(FLAG_MOVED, true, true), "moved to another safe field");
+        assert!(should_notify(FLAG_ENTERED, false, false), "entered a password field");
+        assert!(!should_notify(0, false, false), "still the same unsafe field");
+        assert!(!should_notify(0, true, true), "still the same safe field");
     }
 
     #[test]
