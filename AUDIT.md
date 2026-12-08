@@ -253,3 +253,5 @@ Each takes under an hour and has little risk:
 | 7. AGENTS.md | Commit it, kept identical to CLAUDE.md. | Done. |
 
 The installer is to become a standard Inno Setup wizard that asks whether to install for the current user (no admin) or for all users (Program Files, admin).
+
+**Installer (2026-12-09):** the Rust installer is replaced by an Inno Setup wizard (`installer/TypeFlow.iss`). That closes M6, M7, M8, L15, L16 and L17: setup starts nothing by bare name and has no self-deleting cleanup. It starts TypeFlow as the signed-in user (`runasoriginaluser`), and Inno handles file replacement and uninstall. In CI the Inno compiler is downloaded and checked against a pinned SHA-256.

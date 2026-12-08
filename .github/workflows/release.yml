@@ -76,14 +76,26 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: app
 
+      # Inno Setup is downloaded from its official release and checked against
+      # a pinned SHA-256, so a changed download can't build the setup.
+      - name: Install Inno Setup 6.7.3
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe'
+          $sha = '9C73C3BAE7ED48D44112A0F48E66742C00090BDB5BEF71D9D3C056C66E97B732'
+          $file = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest $url -OutFile $file
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $sha) { throw 'Inno Setup download does not match its SHA-256' }
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$dir" -Wait
+          "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
       - name: Build installer
-        working-directory: installer
-        env:
-          TYPEFLOW_EXE: ${{ github.workspace }}\app\TypeFlow.exe
-        run: cargo build --release --locked
-      - name: Stage installer
-        shell: bash
-        run: mkdir -p setup && cp installer/target/release/typeflow-setup.exe setup/TypeFlow-Setup.exe
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & $env:ISCC /Q "/DAppVersion=$version" "/DAppExe=$env:GITHUB_WORKSPACE\app\TypeFlow.exe" "/O$env:GITHUB_WORKSPACE\setup" /FTypeFlow-Setup installer\TypeFlow.iss
+          if ($LASTEXITCODE -ne 0) { throw 'building the setup failed' }
+
 
       # --- sign the installer ---
       - name: Upload unsigned installer

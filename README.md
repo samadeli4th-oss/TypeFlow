@@ -55,14 +55,17 @@ Real words in the layout you're using are left alone.
 ## Install
 
 1. **[Download `TypeFlow-Setup.exe`](../../releases/latest/download/TypeFlow-Setup.exe)** from the latest release and run it.
-2. Click **Yes**. It installs for your user only, so no admin rights are needed. If the English or
-   Persian keyboard is missing, it offers to add it.
-3. TypeFlow starts right away. Its **A ⇄ س** icon appears next to the clock (at first it may be
+2. Choose **Install for me only** (no admin rights needed) or **Install for all users** (installs to
+   Program Files and asks for admin rights), then follow the wizard. If the English or Persian
+   keyboard is missing, it offers to add it.
+3. TypeFlow starts when setup finishes. Its **A ⇄ س** icon appears next to the clock (at first it may be
    under the **^** arrow; drag it onto the taskbar to keep it visible).
 
 TypeFlow starts with Windows by default; you can turn that off from the tray menu. To remove it, use
-*Settings → Apps → Installed apps → TypeFlow → Uninstall* (your settings and Custom words are kept). Running a newer
-installer updates TypeFlow in place.
+*Settings → Apps → Installed apps → TypeFlow → Uninstall*. It asks whether to also delete your
+settings and Custom words; by default they're kept. Running a newer setup updates TypeFlow in place.
+With an all-users install, each person who wants TypeFlow at sign-in starts it once from the Start
+menu.
 
 > [!TIP]
 > Windows SmartScreen may warn you because the app isn't code-signed yet. Click
@@ -78,10 +81,16 @@ installing. Put it in a folder you'll keep first: Start with Windows remembers w
 Both the **English** and **Persian** keyboards must be installed in Windows
 (*Settings → Time & language → Language & region*).
 
-**Installer details:** the app goes to `%LOCALAPPDATA%\Programs\TypeFlow\` with a Start menu
-shortcut and an entry in *Installed apps*. `TypeFlow-Setup.exe /S` installs without questions (and
-leaves the keyboards alone); `%LOCALAPPDATA%\Programs\TypeFlow\uninstall.exe /uninstall /S`
-removes it.
+**Installer details:** the setup is an [Inno Setup](https://jrsoftware.org/isinfo.php) wizard. The
+app goes to `%LOCALAPPDATA%\Programs\TypeFlow\` (just me) or `Program Files\TypeFlow\` (all
+users), with a Start menu shortcut and an entry in *Installed apps*. TypeFlow itself always runs as
+you, never with admin rights.
+
+- `TypeFlow-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES` installs without questions, for the current
+  user, and leaves the keyboards alone. Add `/ALLUSERS` to install for everyone.
+- `unins000.exe /VERYSILENT` in the install folder removes it, keeping settings and Custom words.
+- An install made by the older TypeFlow setup (0.2.3 and earlier) is taken over: its separate
+  uninstaller and Apps entry are removed.
 
 </details>
 
@@ -271,8 +280,8 @@ as focus may have left the text box. If you turn on **Learn new words**, each wo
 kept in memory with its count until it's learned or TypeFlow restarts (at most 500 words; turning
 learning off clears them). Nothing you type is sent anywhere. The only typed text written to disk is
 your Custom words list: words you add, and, if you turn on **Learn new words**, words you rejected 4
-times. You can see and remove all of them in the Custom words window. Uninstalling TypeFlow keeps
-this list and your settings in `%APPDATA%\TypeFlow\`; delete that folder to remove them.
+times. You can see and remove all of them in the Custom words window. When you uninstall
+TypeFlow, it asks whether to delete this list and your settings in `%APPDATA%\TypeFlow\` too.
 TypeFlow has no network code at all. Auto-correct runs on your PC, using TypeFlow's word lists and
 the spellchecker built into Windows. **Auto-correct when sure** only retypes a word in a field
 TypeFlow has confirmed is an ordinary text box, through the same check as every other feature. It
@@ -331,9 +340,10 @@ powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1
 powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1 -Gnu
 ```
 
-(the second line uses the GNU toolchain). This builds the release app and then
-[`installer/`](installer/), and writes `dist\TypeFlow-Setup-<version>.exe`: one file with the app
-inside.
+(the second line uses the GNU toolchain). This builds the release app and compiles
+[`installer/TypeFlow.iss`](installer/TypeFlow.iss) with Inno Setup 6, which must be installed
+(`winget install JRSoftware.InnoSetup`; pass `-Iscc <path to ISCC.exe>` if it isn't found). It
+writes `dist\TypeFlow-Setup-<version>.exe`: one file with the app inside.
 
 The word lists in `data/` are committed. To regenerate them:
 
@@ -374,7 +384,7 @@ git push origin v0.2.0
 | [`src/fields.rs`](src/fields.rs) | Finds password and number fields through the Windows accessibility APIs, on its own thread. |
 | [`src/mapping.rs`](src/mapping.rs) | A static key map used as a fallback and by the tests. |
 | [`build.rs`](build.rs), [`tools/winres.rs`](tools/winres.rs) | Put the app icon into the exe by writing the resource object directly, so no resource compiler is needed. |
-| [`installer/`](installer/) | The installer: carries the app, installs it for the current user, and uninstalls it. |
+| [`installer/TypeFlow.iss`](installer/TypeFlow.iss) | The Inno Setup wizard: installs for the current user or all users, closes a running TypeFlow first, and uninstalls it (optionally with its settings and Custom words). |
 
 The Persian font and the sounds (`layout.wav`, `auto-fix.wav`, `typo.wav`, and `password-layout.wav` in `assets/sounds/`, played with `PlaySound`) are
 embedded in the exe; the font is registered only for this process, so nothing is installed on your
