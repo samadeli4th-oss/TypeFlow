@@ -17,7 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
 use windows::core::{IUnknown, Interface, BSTR, GUID, HRESULT, VARIANT};
 use windows::Win32::Foundation::*;
@@ -58,6 +58,8 @@ const POLL_MS: u32 = 100;
 
 const STATE_FOCUSED: i32 = 0x0000_0004;
 const STATE_PROTECTED: i32 = 0x2000_0000;
+/// Opens a list while typing: autocomplete boxes, comboboxes, address bars.
+const STATE_HASPOPUP: i32 = 0x4000_0000;
 const ROLE_WINDOW: i32 = 0x09;
 const ROLE_CLIENT: i32 = 0x0A;
 const ROLE_DOCUMENT: i32 = 0x0F;
@@ -107,6 +109,8 @@ static SAFE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SAFE_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 /// The control that confirmation is for.
 static SAFE_CONTROL: AtomicIsize = AtomicIsize::new(0);
+/// The confirmed control may be retyped without asking (see `Field::retype`).
+static SAFE_RETYPE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static TARGET: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
@@ -143,6 +147,7 @@ impl Drop for CheckGuard {
 #[cfg(test)]
 thread_local! {
     static SAFE_FOR_TEST: Cell<Option<bool>> = const { Cell::new(None) };
+    static RETYPE_FOR_TEST: Cell<bool> = const { Cell::new(true) };
     static POKES_FOR_TEST: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -154,6 +159,12 @@ pub fn pokes_for_test() -> u32 {
 #[cfg(test)]
 pub fn set_safe_for_test(safe: Option<bool>) {
     SAFE_FOR_TEST.with(|s| s.set(safe));
+    RETYPE_FOR_TEST.with(|r| r.set(true));
+}
+
+#[cfg(test)]
+pub fn set_retype_for_test(retype: bool) {
+    RETYPE_FOR_TEST.with(|r| r.set(retype));
 }
 
 /// True only while the focused control is confirmed to be an ordinary text box.
@@ -177,6 +188,17 @@ pub fn is_safe_for(foreground: isize, control: isize) -> bool {
         && SAFE_CONTROL.load(Ordering::SeqCst) == control
 }
 
+/// `is_safe`, and the control is one TypeFlow may retype on its own (auto-fix,
+/// auto-correct). Boxes that suggest as you type are left alone: their
+/// selected completion would eat the first Backspace.
+pub fn allows_auto_retype() -> bool {
+    #[cfg(test)]
+    if let Some(safe) = SAFE_FOR_TEST.with(Cell::get) {
+        return safe && RETYPE_FOR_TEST.with(Cell::get);
+    }
+    is_safe() && SAFE_RETYPE.load(Ordering::SeqCst)
+}
+
 /// The control with keyboard focus in `thread`. Doesn't wait on the other app.
 pub fn focused_control(thread: u32) -> isize {
     unsafe {
@@ -195,6 +217,10 @@ struct Field {
     number: bool,
     /// Keys may be read here.
     safe: bool,
+    /// Safe, and text may be retyped here without the user asking: not a box
+    /// that completes or suggests as you type (combo boxes, search and
+    /// address boxes, the browser's own bars).
+    retype: bool,
 }
 
 /// What could be learned about a control. Never its name or contents.
@@ -210,6 +236,8 @@ struct Facts<'a> {
     /// The browser marks it as editable (rich text editors on web pages).
     editable: bool,
     terminal: bool,
+    /// Part of a combo box, or of the browser's own window (address and find bars).
+    suggests: bool,
 }
 
 fn classify(f: &Facts) -> Field {
@@ -219,11 +247,11 @@ fn classify(f: &Facts) -> Field {
         && (f.role == Some(ROLE_SPIN_BUTTON) || f.number_edit || matches!(f.input_type, Some("number" | "tel")));
     let plain_type = matches!(f.input_type, None | Some("text" | "search" | "url" | "email"));
     let text_box = f.role == Some(ROLE_TEXT) || (f.role.is_some() && (f.editor || f.editable));
-    Field {
-        password,
-        number,
-        safe: f.state.is_some() && text_box && plain_type && !password && !number && !f.terminal,
-    }
+    let safe = f.state.is_some() && text_box && plain_type && !password && !number && !f.terminal;
+    let suggests = f.suggests
+        || f.state.is_some_and(|s| s & STATE_HASPOPUP != 0)
+        || matches!(f.input_type, Some("search" | "url"));
+    Field { password, number, safe, retype: safe && !suggests }
 }
 
 /// What UI Automation could learn about a control's type and state. Never its
@@ -278,6 +306,7 @@ fn classify_uia(u: &UiaFacts) -> Field {
         editor: EDITOR_CLASSES.contains(&u.win_class),
         editable: false,
         terminal,
+        suggests: u.control_type == Some(UIA_ComboBoxControlTypeId),
     })
 }
 
@@ -429,7 +458,7 @@ unsafe extern "system" fn on_focus(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object:
         Some(acc) => {
             let fg_class = class_name(foreground);
             let is_browser = POLLED_CLASSES.contains(&fg_class.as_str()) || !pages_of(foreground).is_empty();
-            let (field, unique, is_editor) = inspect(hwnd, &acc, &id);
+            let (field, unique, is_editor) = inspect(hwnd, &acc, &id, false);
             if !is_browser && !field.safe && !field.password && !field.number && !is_terminal_window(hwnd, &fg_class) {
                 if let Some((uia_field, uia_key)) = uia_focused(foreground, false) {
                     publish(foreground, uia_field, uia_key, epoch);
@@ -529,7 +558,7 @@ unsafe fn check_focus_at_unguarded(epoch: u64) -> bool {
         .map(|(element, id, child)| (owner_of(&element).unwrap_or(focused), child, element, id))
         .or_else(|| client_object(focused).map(|acc| (focused, 0, acc, VARIANT::from(0i32))));
     if let Some((window, child, acc, id)) = msaa {
-        let (field, unique, is_editor) = inspect(window, &acc, &id);
+        let (field, unique, is_editor) = inspect(window, &acc, &id, false);
         if !is_browser && !field.safe && !field.password && !field.number && !is_terminal_window(window, &fg_class) {
             if let Some((uia_field, uia_key)) = uia_focused(foreground, false) {
                 publish(foreground, uia_field, uia_key, epoch);
@@ -565,7 +594,7 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> 
             let editable = extra.as_ref().is_some_and(|ia2| ia2.editable);
             if !is_browser_container_role(role, editable) {
                 let owner = owner_of(&element).unwrap_or(foreground);
-                report(foreground, owner, child, &element, &id, epoch);
+                report(foreground, owner, child, &element, &id, epoch, true);
                 return true;
             }
             fg_container = Some((foreground, child, element, id));
@@ -574,7 +603,7 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> 
     for &page in pages {
         if let Some((element, id, child)) = focused_in(page) {
             if is_focused(&element, &id) {
-                report(foreground, page, child, &element, &id, epoch);
+                report(foreground, page, child, &element, &id, epoch, false);
                 return true;
             }
         }
@@ -585,11 +614,11 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> 
     // inside Chrome_RenderWidgetHostHWND, which needs IAccessible2 for `tel`
     // and `xterm-helper-textarea`).
     if let Some((uia_field, uia_key)) = uia_focused(foreground, false) {
-        publish(foreground, uia_field, uia_key, epoch);
+        publish(foreground, Field { retype: false, ..uia_field }, uia_key, epoch);
         return true;
     }
     if let Some((window, child, element, id)) = fg_container {
-        report(foreground, window, child, &element, &id, epoch);
+        report(foreground, window, child, &element, &id, epoch, true);
         return true;
     }
     false
@@ -690,7 +719,7 @@ unsafe fn class_name(window: HWND) -> String {
 
 /// What kind of field this is, its IAccessible2 id if it has one, and whether
 /// its window is in `EDITOR_CLASSES`.
-unsafe fn inspect(window: HWND, acc: &IAccessible, id: &VARIANT) -> (Field, Option<i32>, bool) {
+unsafe fn inspect(window: HWND, acc: &IAccessible, id: &VARIANT, chrome: bool) -> (Field, Option<i32>, bool) {
     let state = acc.get_accState(id).ok().and_then(|v| i32::try_from(&v).ok());
     let extra = accessible2(acc);
     let role = element_role(acc, id, extra.as_ref());
@@ -711,6 +740,7 @@ unsafe fn inspect(window: HWND, acc: &IAccessible, id: &VARIANT) -> (Field, Opti
         terminal: TERMINAL_CLASSES.contains(&class.as_str())
             || TERMINAL_CLASSES.contains(&root.as_str())
             || has_class(attributes, WEB_TERMINAL_CLASS),
+        suggests: chrome || class_name(GetParent(window).unwrap_or_default()).contains("ComboBox"),
     });
     (field, extra.as_ref().map(|ia2| ia2.unique_id), is_editor)
 }
@@ -726,8 +756,9 @@ unsafe fn msaa_key(window: HWND, child: i32, unique: Option<i32>, is_editor: boo
     }
 }
 
-unsafe fn report(foreground: HWND, window: HWND, child: i32, acc: &IAccessible, id: &VARIANT, epoch: u64) {
-    let (field, unique, is_editor) = inspect(window, acc, id);
+/// `chrome`: the control is part of the browser itself, not a web page.
+unsafe fn report(foreground: HWND, window: HWND, child: i32, acc: &IAccessible, id: &VARIANT, epoch: u64, chrome: bool) {
+    let (field, unique, is_editor) = inspect(window, acc, id, chrome);
     let key = msaa_key(window, child, unique, is_editor);
     publish(foreground, field, key, epoch);
 }
@@ -747,6 +778,7 @@ unsafe fn publish(foreground: HWND, field: Field, key: (isize, i64), epoch: u64)
     let was_safe = LAST_SAFE.with(|s| s.replace(field.safe));
     SAFE_FOREGROUND.store(current_fg.0 as isize, Ordering::SeqCst);
     SAFE_CONTROL.store(control, Ordering::SeqCst);
+    SAFE_RETYPE.store(field.retype, Ordering::SeqCst);
     SAFE_EPOCH.store(if field.safe { epoch } else { 0 }, Ordering::SeqCst);
     let flags = if is_new { FLAG_ENTERED } else { 0 } | if moved { FLAG_MOVED } else { 0 };
     if flags != 0 || !field.safe || !was_safe {
@@ -957,8 +989,27 @@ mod tests {
     fn plain_text_fields_are_safe() {
         for kind in [None, Some("text"), Some("email"), Some("search"), Some("url")] {
             let field = classify(&Facts { input_type: kind, ..text_box() });
-            assert_eq!(field, Field { password: false, number: false, safe: true }, "{kind:?}");
+            let retype = !matches!(kind, Some("search" | "url"));
+            assert_eq!(field, Field { password: false, number: false, safe: true, retype }, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn boxes_that_suggest_as_you_type_are_never_retyped_on_their_own() {
+        assert!(classify(&text_box()).retype);
+        for facts in [
+            Facts { state: Some(STATE_HASPOPUP), ..text_box() },
+            Facts { input_type: Some("search"), ..text_box() },
+            Facts { suggests: true, ..text_box() },
+        ] {
+            let field = classify(&facts);
+            assert!(field.safe && !field.retype);
+        }
+        // a field that isn't safe is never retyped either
+        assert!(!classify(&Facts { input_type: Some("password"), ..text_box() }).retype);
+        let combo = classify_uia(&UiaFacts { control_type: Some(UIA_ComboBoxControlTypeId), ..uia_edit() });
+        assert!(combo.safe && !combo.retype);
+        assert!(classify_uia(&uia_edit()).retype);
     }
 
     #[test]
@@ -1024,7 +1075,7 @@ mod tests {
 
     #[test]
     fn uia_classifies_text_password_number_combobox_and_fails_closed() {
-        assert_eq!(classify_uia(&uia_edit()), Field { password: false, number: false, safe: true });
+        assert_eq!(classify_uia(&uia_edit()), Field { password: false, number: false, safe: true, retype: true });
 
         // Password, number, disabled, read-only, unknown -> never safe
         let pwd = classify_uia(&UiaFacts { is_password: Some(true), ..uia_edit() });
@@ -1080,7 +1131,7 @@ mod tests {
                 let window = CreateWindowExW(WINDOW_EX_STYLE(0), class, None, WS_POPUP | WINDOW_STYLE(style as u32),
                     0, 0, 100, 30, None, None, instance, None).unwrap();
                 let acc = client_object(window).unwrap();
-                let (field, _, _) = inspect(window, &acc, &VARIANT::from(0i32));
+                let (field, _, _) = inspect(window, &acc, &VARIANT::from(0i32), false);
                 let _ = DestroyWindow(window);
                 field
             };
@@ -1132,7 +1183,7 @@ mod tests {
 
     #[test]
     fn a_field_counts_as_entered_once() {
-        let password = Field { password: true, number: false, safe: false };
+        let password = Field { password: true, number: false, safe: false, retype: false };
         assert!(entered(None, (1, 5), password));
         assert!(!entered(Some((1, 5)), (1, 5), password));
         assert!(entered(Some((1, 5)), (1, 6), password));

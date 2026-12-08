@@ -255,3 +255,22 @@ Each takes under an hour and has little risk:
 The installer is to become a standard Inno Setup wizard that asks whether to install for the current user (no admin) or for all users (Program Files, admin).
 
 **Installer (2026-12-09):** the Rust installer is replaced by an Inno Setup wizard (`installer/TypeFlow.iss`). That closes M6, M7, M8, L15, L16 and L17: setup starts nothing by bare name and has no self-deleting cleanup. It starts TypeFlow as the signed-in user (`runasoriginaluser`), and Inno handles file replacement and uninstall. In CI the Inno compiler is downloaded and checked against a pinned SHA-256.
+
+## 7. Progress
+
+### Phase 2 (done)
+
+| Finding | What changed |
+|---|---|
+| H2, L11 | `files.rs`: `read_text` tells "no file" apart from "couldn't read" (retries a locked file, reads UTF-8 with or without BOM and UTF-16), and `write_atomic` writes a temp file, syncs it, then renames. `words.txt` lines TypeFlow doesn't understand are kept. If the list couldn't be read, saving reads it again and merges, or saves nothing. |
+| M5 | `settings.ini` is written the same way. If it couldn't be read, it is backed up to `settings.ini.bak` before the first save, and Start with Windows is left alone. |
+| M4 | Both hooks run on their own thread (`typeflow-hooks`); `State` is behind a mutex that neither thread holds while waiting on the other. Every 5 seconds the window thread compares the last input time with what the hooks last saw, and has them put back if Windows dropped them. |
+| L21 | The four `owns()` / `is_panel()` checks are replaced by one check that the window belongs to this process, which works from any thread. |
+| M9 | A `Sure` verdict only covers earlier words that also lean toward the other layout; otherwise the phrase is `Unsure` (a hint, never an auto-fix). |
+| M10 | The field check also records whether a control may be retyped on its own. Controls with a popup (MSAA has-popup state), `search` and `url` inputs, combo boxes and the browser's own bars get a hint or the list instead of an automatic fix. Only role, state and input type are read. |
+| L3 | A `SendInput` that Windows didn't fully take drops the typed text and skips the layout switch. Held modifiers are still not pressed again: a re-press can leave a key stuck down if it's released at that moment, which is worse than the current glitch. |
+| L7 | A failed build of the word lists clears the warming flag; after 3 failures TypeFlow stops trying for the session. |
+| L14 | A word the Windows spellchecker rejects in lowercase is asked about once more, capitalized. |
+| L22 | Custom sounds are read once (up to 2 MB, must be a WAV) and played from memory, so a missing or broken file really falls back to the built-in sound. |
+| L24 | Confirmed: no third-party provider is registered on the test PC, but one could be. The README now says the Windows spelling service hands words to the installed spellchecker. |
+| H3, M8, L15-L17 | Closed earlier (decision 3, and the Inno Setup installer). |

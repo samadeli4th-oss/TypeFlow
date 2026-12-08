@@ -327,11 +327,6 @@ fn client_size(window: HWND) -> (i32, i32) {
 // ---------------------------------------------------------------- public API ---
 
 /// True if `window` is this window, so the keyboard hook leaves it alone.
-pub fn owns(window: HWND) -> bool {
-    let raw = view(|v| v.hwnd);
-    raw != 0 && raw == window.0 as isize
-}
-
 fn is_open() -> bool {
     let raw = view(|v| v.hwnd);
     raw != 0 && unsafe { IsWindowVisible(handle(raw)) }.as_bool()

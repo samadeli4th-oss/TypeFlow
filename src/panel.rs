@@ -266,11 +266,6 @@ fn handle(raw: isize) -> HWND {
 // ---------------------------------------------------------------- public API ---
 
 /// True if `window` is the TypeFlow window.
-pub fn is_panel(window: HWND) -> bool {
-    let raw = get().hwnd;
-    raw != 0 && raw == window.0 as isize
-}
-
 fn is_open() -> bool {
     let raw = get().hwnd;
     raw != 0 && unsafe { IsWindowVisible(handle(raw)) }.as_bool()

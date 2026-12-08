@@ -395,6 +395,22 @@ fn is_real_word(index: &Index, candidate: Candidate, checker: &mut dyn Checker) 
     }
 }
 
+/// Words are looked up in lowercase, which a spellchecker rejects for names
+/// ("monday", "london"): a word it rejects is asked about once more, capitalized.
+fn accepts_any_case(word: &str, mut check: impl FnMut(&str) -> Option<bool>) -> Option<bool> {
+    match check(word) {
+        Some(false) => {
+            let capitalized = with_case(word, true);
+            if capitalized == word {
+                Some(false)
+            } else {
+                check(&capitalized).or(Some(false))
+            }
+        }
+        answer => answer,
+    }
+}
+
 fn with_case(word: &str, capitalized: bool) -> String {
     let mut chars = word.chars();
     match chars.next() {
@@ -419,7 +435,7 @@ mod service {
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-    use super::{Checker, Engine, Lang, Suggestion};
+    use super::{accepts_any_case, Checker, Engine, Lang, Suggestion};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -456,16 +472,18 @@ mod service {
                 Lang::En => self.en.as_ref()?,
                 Lang::Fa => self.fa.as_ref()?,
             };
-            let text = wide(word);
-            unsafe {
-                let errors = checker.Check(PCWSTR(text.as_ptr())).ok()?;
-                let mut error = None;
-                let result = errors.Next(&mut error);
-                if result.is_err() {
-                    return None;
+            accepts_any_case(word, |word| {
+                let text = wide(word);
+                unsafe {
+                    let errors = checker.Check(PCWSTR(text.as_ptr())).ok()?;
+                    let mut error = None;
+                    let result = errors.Next(&mut error);
+                    if result.is_err() {
+                        return None;
+                    }
+                    Some(result != S_OK || error.is_none())
                 }
-                Some(result != S_OK || error.is_none())
-            }
+            })
         }
     }
 
@@ -562,6 +580,16 @@ mod tests {
 
     fn fa(word: &str) -> Vec<Suggestion> {
         engine().suggest(Lang::Fa, word, &fa_to_en(word), &mut NoChecker)
+    }
+
+    #[test]
+    fn a_name_in_lowercase_is_asked_about_capitalized() {
+        let names = |w: &str| Some(w == "Monday" || w == "the");
+        assert_eq!(accepts_any_case("monday", names), Some(true));
+        assert_eq!(accepts_any_case("the", names), Some(true));
+        assert_eq!(accepts_any_case("mondya", names), Some(false));
+        assert_eq!(accepts_any_case("Mondya", names), Some(false), "already capitalized: asked once");
+        assert_eq!(accepts_any_case("monday", |_| None), None, "no checker");
     }
 
     #[test]

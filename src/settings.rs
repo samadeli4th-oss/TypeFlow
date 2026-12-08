@@ -23,6 +23,9 @@
 //! can be edited by hand.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::files;
 
 /// What happens when a password or number field gets focus while the keyboard
 /// isn't English.
@@ -545,26 +548,49 @@ const OLD_FOLDERS: [&str; 2] = ["Smart Keyboard", "layout-hint"];
 /// Loads the saved settings. With no file yet, takes over the settings saved
 /// under one of the app's old names, else uses the defaults.
 pub fn load() -> Settings {
-    path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .or_else(|| OLD_FOLDERS.iter().find_map(|f| settings_file(f).and_then(|p| std::fs::read_to_string(p).ok())))
-        .map(|text| Settings::parse(&text))
-        .unwrap_or_default()
+    let read = |p: PathBuf| files::read_text(&p).ok().flatten();
+    let Some(file) = path() else { return Settings::default() };
+    match files::read_text(&file) {
+        Ok(Some(text)) => Settings::parse(&text),
+        Ok(None) => OLD_FOLDERS
+            .iter()
+            .find_map(|f| settings_file(f).and_then(read))
+            .map(|text| Settings::parse(&text))
+            .unwrap_or_default(),
+        Err(e) => {
+            // The defaults are used for now, but they mustn't act as if they
+            // were the user's choice (see `loaded`), and the file is backed up
+            // before it is first replaced.
+            eprintln!("could not read {}: {e}", file.display());
+            LOAD_FAILED.store(true, Ordering::Relaxed);
+            Settings::default()
+        }
+    }
 }
+
+/// Whether `load` read the user's settings (or found none). False when the
+/// file exists but couldn't be read: then the defaults in use are a guess,
+/// and settings with side effects outside TypeFlow (Start with Windows) are
+/// left as they are.
+pub fn loaded() -> bool {
+    !LOAD_FAILED.load(Ordering::Relaxed)
+}
+
+static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn save(settings: &Settings) {
     let Some(p) = path() else { return };
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if LOAD_FAILED.swap(false, Ordering::Relaxed) {
+        files::back_up(&p);
     }
-    if let Err(e) = std::fs::write(&p, settings.to_text()) {
+    if let Err(e) = files::write_atomic(&p, &settings.to_text()) {
         eprintln!("could not save {}: {e}", p.display());
     }
 }
 
 /// Writes the settings file only if it does not exist yet.
 pub fn ensure_saved(settings: &Settings) {
-    if path().is_some_and(|p| !p.exists()) {
+    if loaded() && path().is_some_and(|p| !p.exists()) {
         save(settings);
     }
 }
