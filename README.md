@@ -107,11 +107,14 @@ You can add any number of custom **Accept keys** or key combinations (such as <k
 Turn it on for English, فارسی, or both in the TypeFlow window. After you finish a misspelled word
 with <kbd>Space</kbd>, a list of up to 5 corrections appears near the text cursor, most likely first,
 each with its confidence, and a sound plays that is different from the wrong-layout sound. Nothing
-changes until you choose one.
+changes until you choose one. The confidence compares the corrections with each other: it says how
+much more likely one is than the others, not how sure TypeFlow is that your word is misspelled. A
+word with only one likely correction shows 99%.
 
 Turn on **Auto-correct when sure** (off by default, under the language switches) to skip the list
 when TypeFlow is confident. For each language whose Auto-correct switch is on, if the top
-correction's confidence is over 95%, TypeFlow replaces the word right away and plays the
+correction's confidence is over 95% (so also whenever it is the only likely correction), TypeFlow
+replaces the word right away and plays the
 **Auto-correct typo** sound. Anything less sure still shows the list, and so does a word you've
 already typed past. To undo a correction, press <kbd>Pause</kbd> or tap <kbd>Right Ctrl</kbd> right
 after it (this puts back the word you typed), or press <kbd>Ctrl</kbd>+<kbd>Z</kbd> in the app,
@@ -283,7 +286,7 @@ its name or contents. In Chrome, Edge, and Electron apps, this turns on their ac
 
 Two limits remain. A site or app that shows a password box but reports it as plain text can't be told
 apart from a real text box, and a script that moves focus inside a page can go unnoticed for about a
-quarter of a second, the interval at which TypeFlow rechecks browsers and Electron apps (a little
+tenth of a second, the interval at which TypeFlow rechecks browsers and Electron apps (a little
 longer if the app is slow to answer).
 
 ## Code signing policy

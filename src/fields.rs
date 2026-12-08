@@ -52,7 +52,9 @@ const MAX_TRIES: u32 = 8;
 /// announce focus moving between them (Firefox not at all), so their focused
 /// element is looked at on a timer while they're in front.
 const POLLED_CLASSES: [&str; 2] = ["MozillaWindowClass", "Chrome_WidgetWin_1"];
-const POLL_MS: u32 = 250;
+/// Kept short on purpose: until the next look, a script that moves focus to a
+/// password box inside the page goes unnoticed (see README, Privacy).
+const POLL_MS: u32 = 100;
 
 const STATE_FOCUSED: i32 = 0x0000_0004;
 const STATE_PROTECTED: i32 = 0x2000_0000;
@@ -634,7 +636,9 @@ struct Ia2 {
 }
 
 /// Attributes, unique id, editable state and numeric role from IAccessible2,
-/// which browsers implement.
+/// which browsers implement. The attribute string is read whole (IAccessible2
+/// can't be asked for one key): only `text-input-type` and `class` are used
+/// from it, and it's dropped with the check. CLAUDE.md rule 5 allows this.
 unsafe fn accessible2(acc: &IAccessible) -> Option<Ia2> {
     let service = acc.cast::<IServiceProvider>().ok()?;
     let mut object: *mut c_void = std::ptr::null_mut();

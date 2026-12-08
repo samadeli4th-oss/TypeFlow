@@ -238,4 +238,18 @@ Each takes under an hour and has little risk:
 4. **Hook thread:** are you open to moving the hooks off the UI thread (the robust fix for M4, but a larger change), or do you prefer the smaller fix of writer thread plus hook health check?
 5. **IAccessible2 attributes (L2):** is reading the whole attribute string acceptable under rule 5, given that only `text-input-type` and `class` are used and nothing is kept? Or should this become an explicit exception in CLAUDE.md?
 6. **Browser recheck interval:** 250 ms was presumably raised from 100 ms for CPU reasons. Which matters more to you, the shorter privacy window or lower background CPU?
-7. **Untracked files:** `AGENTS.md` duplicates `CLAUDE.md`. Do you intend to commit it, and should the two be kept in sync (or should one point to the other)?
+7. **Untracked files (answered below):** `AGENTS.md` duplicates `CLAUDE.md`. Do you intend to commit it, and should the two be kept in sync (or should one point to the other)?
+
+## 6. Decisions (2026-12-09)
+
+| Question | Decision | Status |
+|---|---|---|
+| 1. Typing buffer | Keep up to 400 keys and describe that. | Done in Phase 1 (README Privacy). |
+| 2. Uninstall data | Offer to delete `%APPDATA%\TypeFlow`. | Goes into the new Inno Setup uninstaller. |
+| 3. Auto-correct when sure | Keep the current behaviour; say that the percentage is relative. | README Auto-correct section reworded; H3 closed as accepted behaviour. |
+| 4. Hook thread | Larger change: move both hooks to a dedicated thread. | Phase 2 (M4). |
+| 5. IAccessible2 attributes | An explicit exception to rule 5. | Added to CLAUDE.md / AGENTS.md; L2 closed. |
+| 6. Browser recheck | Privacy first: `POLL_MS` back to 100. | Done; README says a tenth of a second again. L23 stays open (post only on change). |
+| 7. AGENTS.md | Commit it, kept identical to CLAUDE.md. | Done. |
+
+The installer is to become a standard Inno Setup wizard that asks whether to install for the current user (no admin) or for all users (Program Files, admin).
