@@ -121,6 +121,48 @@ thread_local! {
     static LAST_SAFE: Cell<bool> = const { Cell::new(false) };
     static IN_CHECK: Cell<bool> = const { Cell::new(false) };
     static UIA: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+    /// The browser element the last full check confirmed (see `quick_check`).
+    static QUICK: RefCell<Option<Quick>> = const { RefCell::new(None) };
+}
+
+/// A full check of a browser walks the accessibility tree twice across
+/// processes (~40 ms), ten times a second. When nothing has moved, it is
+/// enough to ask the element found last time whether it still has focus and
+/// to read its type again (~4 ms). This remembers that element. It is only
+/// ever a shortcut to the same answer: a focus event, another window, other
+/// page windows, or the element or its container losing focus all mean a full
+/// check, and so does every `FULL_CHECK_EVERY`th poll.
+struct Quick {
+    at: QuickKey,
+    polls: u32,
+    /// The browser's container (the web view) that was focused when the
+    /// element was found inside the page: if the browser's own bars take
+    /// focus, it loses it.
+    container: Option<(IAccessible, VARIANT)>,
+    window: HWND,
+    child: i32,
+    element: IAccessible,
+    id: VARIANT,
+    chrome: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct QuickKey {
+    epoch: u64,
+    foreground: isize,
+    pages: Vec<isize>,
+}
+
+const FULL_CHECK_EVERY: u32 = 10;
+
+/// Whether the element remembered at `then`, after `polls` quick checks, may
+/// be checked again quickly at `now`.
+fn quick_applies(then: &QuickKey, polls: u32, now: &QuickKey) -> bool {
+    then == now && polls + 1 < FULL_CHECK_EVERY
+}
+
+fn forget_quick() {
+    QUICK.with(|q| q.borrow_mut().take());
 }
 
 struct CheckGuard;
@@ -541,8 +583,14 @@ unsafe fn check_focus_at_unguarded(epoch: u64) -> bool {
     }
     let pages = pages_of(foreground);
     if !pages.is_empty() {
-        return check_chromium_focus(foreground, &pages, epoch);
+        let key = QuickKey { epoch, foreground: foreground.0 as isize, pages: pages.iter().map(|p| p.0 as isize).collect() };
+        if quick_check(foreground, &key) {
+            return true;
+        }
+        forget_quick();
+        return check_chromium_focus(foreground, &pages, key);
     }
+    forget_quick();
     let fg_class = class_name(foreground);
     let is_browser = POLLED_CLASSES.contains(&fg_class.as_str());
     let thread = GetWindowThreadProcessId(foreground, None);
@@ -584,7 +632,43 @@ unsafe fn check_focus_at_unguarded(epoch: u64) -> bool {
 /// (`Chrome_WidgetWin_1`), while web pages live inside `Chrome_RenderWidgetHostHWND`
 /// children (`pages`). Checking `Chrome_RenderWidgetHostHWND` first without
 /// verifying `STATE_FOCUSED` would let an unfocused page shadow the address bar.
-unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> bool {
+/// Checks again the element the last full check found, if nothing has moved
+/// since. False means a full check is needed.
+unsafe fn quick_check(foreground: HWND, now: &QuickKey) -> bool {
+    let Some((container, window, child, element, id, chrome)) = QUICK.with(|q| {
+        let mut q = q.borrow_mut();
+        let quick = q.as_mut()?;
+        if !quick_applies(&quick.at, quick.polls, now) {
+            return None;
+        }
+        quick.polls += 1;
+        Some((quick.container.clone(), quick.window, quick.child, quick.element.clone(), quick.id.clone(), quick.chrome))
+    }) else {
+        return false;
+    };
+    if container.is_some_and(|(acc, id)| !is_focused(&acc, &id)) || !is_focused(&element, &id) {
+        return false;
+    }
+    report(foreground, window, child, &element, &id, now.epoch, chrome);
+    true
+}
+
+unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], key: QuickKey) -> bool {
+    let epoch = key.epoch;
+    let remember = |container: Option<(IAccessible, VARIANT)>, window, child, element: &IAccessible, id: &VARIANT, chrome| {
+        QUICK.with(|q| {
+            *q.borrow_mut() = Some(Quick {
+                at: key.clone(),
+                polls: 0,
+                container,
+                window,
+                child,
+                element: element.clone(),
+                id: id.clone(),
+                chrome,
+            })
+        });
+    };
     let mut fg_container: Option<(HWND, i32, IAccessible, VARIANT)> = None;
     if let Some((element, id, child)) = focused_in(foreground) {
         if is_focused(&element, &id) {
@@ -594,6 +678,7 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> 
             if !is_browser_container_role(role, editable) {
                 let owner = owner_of(&element).unwrap_or(foreground);
                 report(foreground, owner, child, &element, &id, epoch, true);
+                remember(None, owner, child, &element, &id, true);
                 return true;
             }
             fg_container = Some((foreground, child, element, id));
@@ -603,6 +688,11 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> 
         if let Some((element, id, child)) = focused_in(page) {
             if is_focused(&element, &id) {
                 report(foreground, page, child, &element, &id, epoch, false);
+                // without a focused container, the browser's bars taking
+                // focus can't be noticed quickly: always check fully
+                if let Some((_, _, container, container_id)) = &fg_container {
+                    remember(Some((container.clone(), container_id.clone())), page, child, &element, &id, false);
+                }
                 return true;
             }
         }
@@ -631,6 +721,7 @@ unsafe fn owner_of(element: &IAccessible) -> Option<HWND> {
 }
 
 unsafe fn not_safe() {
+    forget_quick();
     SAFE_EPOCH.store(0, Ordering::SeqCst);
     let was_safe = LAST_SAFE.with(|s| s.replace(false));
     if should_notify(0, false, was_safe) {
@@ -1005,6 +1096,43 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_check_only_follows_a_full_check_when_nothing_moved() {
+        let then = QuickKey { epoch: 7, foreground: 100, pages: vec![200] };
+        assert!(quick_applies(&then, 0, &then.clone()));
+        let focus_event = QuickKey { epoch: 8, ..then.clone() };
+        assert!(!quick_applies(&then, 0, &focus_event), "a focus event or poke means a full check");
+        let other_window = QuickKey { foreground: 101, ..then.clone() };
+        assert!(!quick_applies(&then, 0, &other_window), "another foreground window");
+        let new_page = QuickKey { pages: vec![200, 201], ..then.clone() };
+        assert!(!quick_applies(&then, 0, &new_page), "the browser's page windows changed");
+        assert!(quick_applies(&then, FULL_CHECK_EVERY - 2, &then));
+        assert!(!quick_applies(&then, FULL_CHECK_EVERY - 1, &then), "a full check at least every N polls");
+    }
+
+    #[test]
+    fn losing_safety_forgets_the_remembered_element() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let desktop = GetDesktopWindow();
+            let element = client_object(desktop).expect("the desktop has an accessible object");
+            QUICK.with(|q| {
+                *q.borrow_mut() = Some(Quick {
+                    at: QuickKey { epoch: 1, foreground: 1, pages: vec![] },
+                    polls: 0,
+                    container: None,
+                    window: desktop,
+                    child: 0,
+                    element,
+                    id: VARIANT::from(0i32),
+                    chrome: false,
+                })
+            });
+            not_safe();
+            assert!(QUICK.with(|q| q.borrow().is_none()), "fail closed: the next check is a full one");
+        }
+    }
+
+    #[test]
     fn plain_text_fields_are_safe() {
         for kind in [None, Some("text"), Some("email"), Some("search"), Some("url")] {
             let field = classify(&Facts { input_type: kind, ..text_box() });
@@ -1233,5 +1361,61 @@ mod tests {
         assert!(CheckGuard::enter().is_none(), "nested check must be rejected");
         poke();
         assert!(!is_safe(), "re-entry must leave the field unconfirmed");
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+    use std::time::Instant;
+
+    /// Run with the browser or Electron app to measure in front:
+    /// cargo test poll_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn poll_cost() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let fg = GetForegroundWindow();
+            println!("foreground class {}", class_name(fg));
+            let n = 20;
+            let time = |label: &str, f: &mut dyn FnMut()| {
+                let t = Instant::now();
+                for _ in 0..n {
+                    f();
+                }
+                println!("{label:28} {:>7.2} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+            };
+            let pages = pages_of(fg);
+            println!("{} page window(s)", pages.len());
+            time("pages_of", &mut || drop(pages_of(fg)));
+            time("client_object(fg)", &mut || drop(client_object(fg)));
+            time("focused_in(fg)", &mut || drop(focused_in(fg)));
+            if let Some((e, id, _)) = focused_in(fg) {
+                time("  is_focused", &mut || { let _ = is_focused(&e, &id); });
+                time("  accessible2", &mut || drop(accessible2(&e)));
+                time("  inspect", &mut || { let _ = inspect(fg, &e, &id, true); });
+                println!("  fg focused: {}", is_focused(&e, &id));
+            }
+            for &p in &pages {
+                time("focused_in(page)", &mut || drop(focused_in(p)));
+                if let Some((e, id, _)) = focused_in(p) {
+                    time("  is_focused", &mut || { let _ = is_focused(&e, &id); });
+                    time("  inspect", &mut || { let _ = inspect(p, &e, &id, false); });
+                    println!("  page focused: {}", is_focused(&e, &id));
+                }
+            }
+            time("uia_focused(fg)", &mut || { let _ = uia_focused(fg, false); });
+            forget_quick();
+            time("full check", &mut || {
+                forget_quick();
+                let _ = check_focus_at_unguarded(EPOCH.load(Ordering::SeqCst));
+            });
+            let _ = check_focus_at_unguarded(EPOCH.load(Ordering::SeqCst));
+            println!("remembered: {}", QUICK.with(|q| q.borrow().is_some()));
+            time("poll (quick when it can)", &mut || {
+                let _ = check_focus_at_unguarded(EPOCH.load(Ordering::SeqCst));
+            });
+        }
     }
 }

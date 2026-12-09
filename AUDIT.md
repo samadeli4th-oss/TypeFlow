@@ -281,7 +281,7 @@ The installer is to become a standard Inno Setup wizard that asks whether to ins
 |---|---|
 | L6 | The spelling thread takes everything waiting in its queue at once and checks only the newest word (older answers were already ignored). |
 | L13 | Only the languages with auto-correct on get the full typo index. The other language keeps a light index (its sorted word list, no deletion table), used only to see whether a word was typed in the wrong layout; it finds one-edit words by trying each edit, with the same results (tested). Turning a language on upgrades its index. Not done: sharing one parsed table between `detect.rs` and `spell.rs`, since the two keep different data. The memory saved was not measured. |
-| L23 | The field watcher posts `WM_APP_FIELD` only when something changed (field entered or moved, safe turned on or off). Polling stays at 100 ms (decision 6). |
+| L23 | The field watcher posts `WM_APP_FIELD` only when something changed (field entered or moved, safe turned on or off). Polling stays at 100 ms (decision 6). Each poll is also cheaper now: it rechecks the element the last full check found, if no focus event came, the windows are the same and the element and its web view still have focus. It still reads the field's type every time, and a full check runs at least every tenth poll. With an Electron app in front, CPU went from 0.78 to about 0.31 s per 10 s. |
 
 ### Phase 4 (done)
 
