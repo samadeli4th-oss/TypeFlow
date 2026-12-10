@@ -357,6 +357,15 @@ fn is_browser_container_role(role: Option<i32>, editable: bool) -> bool {
     !editable && matches!(role, None | Some(ROLE_WINDOW | ROLE_CLIENT | ROLE_PANE | ROLE_DOCUMENT | ROLE_GROUPING))
 }
 
+/// Whether an element with these ancestors is part of a web page: a document
+/// comes before the window. The browser's own bars have none.
+fn inside_document(ancestors: impl Iterator<Item = Option<i32>>) -> bool {
+    ancestors
+        .take(64)
+        .take_while(|&role| role != Some(ROLE_WINDOW))
+        .any(|role| role == Some(ROLE_DOCUMENT))
+}
+
 /// Whether IAccessible2's `class:a b;` attribute includes `name`.
 fn has_class(attributes: &str, name: &str) -> bool {
     attributes
@@ -677,8 +686,10 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], key: QuickKey) 
             let editable = extra.as_ref().is_some_and(|ia2| ia2.editable);
             if !is_browser_container_role(role, editable) {
                 let owner = owner_of(&element).unwrap_or(foreground);
-                report(foreground, owner, child, &element, &id, epoch, true);
-                remember(None, owner, child, &element, &id, true);
+                // the top window also answers for boxes inside web pages
+                let chrome = !inside_document(ancestor_roles(&element));
+                report(foreground, owner, child, &element, &id, epoch, chrome);
+                remember(None, owner, child, &element, &id, chrome);
                 return true;
             }
             fg_container = Some((foreground, child, element, id));
@@ -711,6 +722,13 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], key: QuickKey) 
         return true;
     }
     false
+}
+
+/// The roles of the elements around `element`, nearest first. Roles only.
+unsafe fn ancestor_roles(element: &IAccessible) -> impl Iterator<Item = Option<i32>> {
+    let parent = |acc: &IAccessible| acc.accParent().ok().and_then(|d| d.cast::<IAccessible>().ok());
+    std::iter::successors(parent(element), move |acc| parent(acc))
+        .map(|acc| unsafe { element_role(&acc, &VARIANT::from(0i32), None) })
 }
 
 /// The window that really holds an accessible element.
@@ -1139,6 +1157,17 @@ mod tests {
             let retype = !matches!(kind, Some("search" | "url"));
             assert_eq!(field, Field { password: false, number: false, safe: true, retype }, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_web_page_box_found_through_the_top_window_is_not_a_browser_bar() {
+        let inside = |roles: &[i32]| inside_document(roles.iter().map(|&r| Some(r)));
+        // a text area in a page, as Chromium reports it through its top window
+        assert!(inside(&[ROLE_GROUPING, ROLE_DOCUMENT, ROLE_WINDOW, ROLE_PANE]));
+        // the address and find bars: no document before the window
+        assert!(!inside(&[ROLE_GROUPING, ROLE_PANE, ROLE_WINDOW]));
+        assert!(!inside(&[ROLE_PANE, ROLE_WINDOW, ROLE_DOCUMENT]));
+        assert!(!inside(&[]));
     }
 
     #[test]
