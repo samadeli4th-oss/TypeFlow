@@ -758,6 +758,16 @@ impl State {
     }
 
     fn on_key_up(&mut self, vk: u32) -> bool {
+        // The gate, as for key-down: a key-up in a field not confirmed safe is
+        // passed on without being looked at. Anything still pending from the
+        // field before is dropped, since focus has moved.
+        let (hwnd, tid) = foreground();
+        if !fields::is_safe_for(hwnd.0 as isize, fields::focused_control(tid)) {
+            self.tap_down = None;
+            self.tap_mod = None;
+            self.swallowed_vks.clear();
+            return false;
+        }
         if let Some(pos) = self.swallowed_vks.iter().position(|&k| k == vk) {
             self.swallowed_vks.swap_remove(pos);
             return true;
@@ -766,7 +776,7 @@ impl State {
             self.tap_down = None;
         }
         if let Some((tap_vk, at)) = self.tap_mod.take() {
-            if tap_vk == vk && at.elapsed() <= MODIFIER_TAP_MAX && fields::is_safe() {
+            if tap_vk == vk && at.elapsed() <= MODIFIER_TAP_MAX {
                 if self.bubble.is_some() && tray::get(&tray::ENABLED) {
                     post(self.window, WM_APP_HOTKEY, 0, 0);
                 } else if self.spell.is_some() {
@@ -1074,18 +1084,25 @@ impl State {
 
     /// Sends the word just finished to the spelling thread.
     fn request_spelling(&mut self, end: usize) {
-        if self.bubble.is_some() || !fields::is_safe() {
-            return; // a layout hint always comes first
-        }
-        let Some((target, other)) = self.spell_target(end) else { return };
-        if !spell_enabled(target.lang) || userwords::contains(target.lang, &detect::lookup_key(target.lang, &target.word)) {
-            return;
-        }
+        let Some((target, other)) = self.spelling_request(end, spell_enabled) else { return };
         let window = self.window;
         let service = self.spell_service.get_or_insert_with(|| spell::Service::start(window, WM_APP_SPELL));
         self.spell_next += 1;
         service.check(self.spell_next, target.lang, target.word.clone(), other);
         self.spell_pending = Some((self.spell_next, target));
+    }
+
+    /// The word to send to the spelling thread, if any. The secure-field gate
+    /// comes first: nothing from an unconfirmed field is looked at.
+    fn spelling_request(&self, end: usize, enabled: impl Fn(Lang) -> bool) -> Option<(SpellTarget, String)> {
+        if self.bubble.is_some() || !fields::is_safe() {
+            return None; // a layout hint always comes first
+        }
+        let (target, other) = self.spell_target(end)?;
+        if !enabled(target.lang) || userwords::contains(target.lang, &detect::lookup_key(target.lang, &target.word)) {
+            return None;
+        }
+        Some((target, other))
     }
 
     /// The word is still exactly where it was when it was checked.
@@ -1219,8 +1236,12 @@ fn spell_enabled(lang: Lang) -> bool {
 
 /// Counts a rejected hint or auto-fix, if learning is on.
 fn learn_rejection(candidate: Option<Candidate>) {
+    learn_rejection_if(tray::get(&tray::LEARN_WORDS), candidate);
+}
+
+fn learn_rejection_if(learning: bool, candidate: Option<Candidate>) {
     let Some(c) = candidate else { return };
-    if tray::get(&tray::LEARN_WORDS) && fields::is_safe() && userwords::reject(c.lang, &c.word) {
+    if learning && fields::is_safe() && userwords::reject(c.lang, &c.word) {
         userwords::save();
         words::refresh();
         panel::refresh();
@@ -1573,7 +1594,7 @@ fn perform(window: HWND, action: Action) {
         action,
         Action::Show { .. } | Action::Convert { .. } | Action::ShowSpell { .. } | Action::Replace { .. } | Action::AddWord { .. }
     );
-    if uses_text && !fields::is_safe() {
+    if uses_text && !still_in_confirmed_field() {
         wipe_text(window);
         return;
     }
@@ -1628,6 +1649,20 @@ fn perform(window: HWND, action: Action) {
             }
         }
     }
+}
+
+/// Focus is still on the control the text was typed in, and that control is
+/// still confirmed safe. The epoch alone isn't enough here: it only changes once
+/// the field watcher has handled the focus event, and that thread can be held
+/// up by a slow app while focus has already moved somewhere else.
+fn still_in_confirmed_field() -> bool {
+    let (hwnd, tid) = foreground();
+    let control = fields::focused_control(tid);
+    confirmed_target(with_state(|s| (s.foreground, s.control)), hwnd, control)
+}
+
+fn confirmed_target(typed_in: Option<(HWND, isize)>, hwnd: HWND, control: isize) -> bool {
+    typed_in == Some((hwnd, control)) && fields::is_safe_for(hwnd.0 as isize, control)
 }
 
 /// The field is no longer confirmed safe: keep nothing from it.
@@ -2652,6 +2687,65 @@ mod tests {
         perform(HWND::default(), Action::AddWord { lang: Lang::En, word: "marmonix".into() });
         fields::set_safe_for_test(None);
         assert!(!userwords::contains(Lang::En, "marmonix"));
+    }
+
+    #[test]
+    fn spelling_never_sees_a_word_from_a_secure_field() {
+        userwords::clear_for_test();
+        let mut st = state();
+        type_en(&mut st, "recieve ");
+        let end = st.run.len();
+        fields::set_safe_for_test(Some(true));
+        assert!(st.spelling_request(end, |_| true).is_some(), "a confirmed field is checked");
+        fields::set_safe_for_test(Some(false));
+        assert!(st.spelling_request(end, |_| true).is_none());
+        st.request_spelling(end);
+        fields::set_safe_for_test(None);
+        assert!(st.spell_pending.is_none() && st.spell_service.is_none());
+    }
+
+    #[test]
+    fn learning_never_counts_a_word_from_a_secure_field() {
+        userwords::clear_for_test();
+        let candidate = || Some(Candidate { start: 0, end: 4, generation: 0, lang: Lang::En, word: "sghl".into() });
+        fields::set_safe_for_test(Some(false));
+        for _ in 0..5 {
+            learn_rejection_if(true, candidate());
+        }
+        assert_eq!(userwords::rejections_for_test(), 0);
+        assert!(!userwords::contains(Lang::En, "sghl"));
+        fields::set_safe_for_test(Some(true));
+        learn_rejection_if(true, candidate());
+        fields::set_safe_for_test(None);
+        assert_eq!(userwords::rejections_for_test(), 1, "a confirmed field is counted");
+    }
+
+    #[test]
+    fn a_key_up_in_a_secure_field_is_not_looked_at() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        hint_on(&mut st, "sghl ");
+        assert!(st.on_key_with_mods(VK_TAB_CODE, 0x0F, Modifiers::default()));
+        st.on_key_with_mods(VK_RCTRL_CODE, 0x1D, Modifiers { ctrl: true, ..Modifiers::default() });
+        assert!(st.tap_mod.is_some());
+        fields::set_safe_for_test(Some(false));
+        assert!(!st.on_key_up(VK_TAB_CODE), "passed on, not swallowed");
+        assert!(!st.on_key_up(VK_RCTRL_CODE));
+        fields::set_safe_for_test(None);
+        assert!(st.swallowed_vks.is_empty() && st.tap_down.is_none() && st.tap_mod.is_none());
+    }
+
+    #[test]
+    fn text_is_only_retyped_into_the_control_it_was_typed_in() {
+        let (a, b) = (HWND(1 as _), HWND(2 as _));
+        fields::set_safe_for_test(Some(true));
+        assert!(confirmed_target(Some((a, 5)), a, 5));
+        assert!(!confirmed_target(Some((a, 5)), b, 5), "another window");
+        assert!(!confirmed_target(Some((a, 5)), a, 6), "another control");
+        assert!(!confirmed_target(None, a, 5));
+        fields::set_safe_for_test(Some(false));
+        assert!(!confirmed_target(Some((a, 5)), a, 5), "no longer confirmed");
+        fields::set_safe_for_test(None);
     }
 
     #[test]

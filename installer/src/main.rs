@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, HKL};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -35,6 +37,11 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn main() {
+    // Setup usually runs from Downloads: load system DLLs only from System32,
+    // never a planted copy next to this exe.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     let args: Vec<String> = std::env::args().skip(1).map(|a| a.to_lowercase()).collect();
     let quiet = args.iter().any(|a| a == "/s" || a == "/silent");
     let result = if args.iter().any(|a| a == "/uninstall") { uninstall(quiet) } else { install(quiet) };
@@ -54,6 +61,17 @@ fn env_dir(name: &str) -> Result<PathBuf, String> {
 
 fn install_dir() -> Result<PathBuf, String> {
     Ok(env_dir("LOCALAPPDATA")?.join("Programs").join(NAME))
+}
+
+/// `C:\Windows\System32`. Programs are started from here by full path: a bare
+/// name would be looked up next to this exe first, usually in Downloads.
+fn system_dir() -> Result<PathBuf, String> {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("Could not find the Windows system folder.".into());
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
 }
 
 fn shortcut_path() -> Result<PathBuf, String> {
@@ -248,12 +266,15 @@ fn keyboards() {
         if (-not ($l | Where-Object LanguageTag -like 'en*')) { $l.Add('en-US') }; \
         if (-not ($l | Where-Object LanguageTag -like 'fa*')) { $l.Add('fa-IR') }; \
         Set-WinUserLanguageList $l -Force";
-    let ok = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let powershell = system_dir().map(|dir| dir.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+    let ok = powershell.is_ok_and(|powershell| {
+        Command::new(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    });
     let (en, fa) = layouts();
     if !ok || !(en && fa) {
         message(
@@ -269,7 +290,8 @@ fn keyboards() {
 // ----------------------------------------------------------- uninstall ---
 
 fn uninstall(quiet: bool) -> Result<(), String> {
-    if !quiet && !ask(&format!("Remove {NAME} from this computer?\n\nYour settings are kept.")) {
+    if !quiet && !ask(&format!("Remove {NAME} from this computer?\n\nYour settings and Custom words are kept in \
+             %APPDATA%\\{NAME}. Delete that folder to remove them too.")) {
         return Ok(());
     }
     let dir = install_dir()?;
@@ -290,8 +312,14 @@ fn uninstall(quiet: bool) -> Result<(), String> {
     }
     // This uninstaller is running from that folder, so a short-lived hidden
     // cmd removes the folder once it has exited.
-    let _ = Command::new("cmd.exe")
-        .raw_arg(format!("/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"{}\"", dir.display()))
+    // /s: cmd strips only the outer quotes, so the quoted paths inside survive
+    let system = system_dir()?;
+    let _ = Command::new(system.join("cmd.exe"))
+        .raw_arg(format!(
+            "/s /c \"\"{}\" 127.0.0.1 -n 3 >nul & rmdir /s /q \"{}\"\"",
+            system.join("PING.EXE").display(),
+            dir.display()
+        ))
         .current_dir(std::env::temp_dir())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();

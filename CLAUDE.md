@@ -17,6 +17,9 @@ confirmed counts as secure.
 4. **Derive nothing.** Do not keep their length, timing, key counts, hashes or statistics.
 5. **Read only the field's type.** Field checks may read a control's role, state and input type,
    never its name, value or contents.
+   *Accepted exception:* browsers only report the input type through IAccessible2's attribute
+   string, which can't be asked for one key, so the whole string may be read. Only `text-input-type`
+   and `class` may be used from it, and it is dropped at the end of the check, never stored or logged.
 6. **Handle hooks strictly.** Windows delivers every key to the low-level hook. For a secure field,
    the hook passes the key to the next hook and does nothing else with it.
 7. **Use one gate.** Every feature that reads typed text goes through the same secure-field check, and

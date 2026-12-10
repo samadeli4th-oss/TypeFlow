@@ -61,7 +61,7 @@ Real words in the layout you're using are left alone.
    under the **^** arrow; drag it onto the taskbar to keep it visible).
 
 TypeFlow starts with Windows by default; you can turn that off from the tray menu. To remove it, use
-*Settings → Apps → Installed apps → TypeFlow → Uninstall* (your settings are kept). Running a newer
+*Settings → Apps → Installed apps → TypeFlow → Uninstall* (your settings and Custom words are kept). Running a newer
 installer updates TypeFlow in place.
 
 > [!TIP]
@@ -107,11 +107,14 @@ You can add any number of custom **Accept keys** or key combinations (such as <k
 Turn it on for English, فارسی, or both in the TypeFlow window. After you finish a misspelled word
 with <kbd>Space</kbd>, a list of up to 5 corrections appears near the text cursor, most likely first,
 each with its confidence, and a sound plays that is different from the wrong-layout sound. Nothing
-changes until you choose one.
+changes until you choose one. The confidence compares the corrections with each other: it says how
+much more likely one is than the others, not how sure TypeFlow is that your word is misspelled. A
+word with only one likely correction shows 99%.
 
 Turn on **Auto-correct when sure** (off by default, under the language switches) to skip the list
 when TypeFlow is confident. For each language whose Auto-correct switch is on, if the top
-correction's confidence is over 95%, TypeFlow replaces the word right away and plays the
+correction's confidence is over 95% (so also whenever it is the only likely correction), TypeFlow
+replaces the word right away and plays the
 **Auto-correct typo** sound. Anything less sure still shows the list, and so does a word you've
 already typed past. To undo a correction, press <kbd>Pause</kbd> or tap <kbd>Right Ctrl</kbd> right
 after it (this puts back the word you typed), or press <kbd>Ctrl</kbd>+<kbd>Z</kbd> in the app,
@@ -250,7 +253,8 @@ Custom words are in `%APPDATA%\TypeFlow\words.txt`, one `language<TAB>word` per 
 exe, start it once from the new place and the entry follows. Debug builds never touch that entry.
 
 More options are constants at the top of [`src/win.rs`](src/win.rs): `SWITCH_LAYOUT`,
-`HOTKEY_VK`, `RCTRL_TAP`, `TAB_ACCEPTS`, `IDLE_MS` and `BUBBLE_MS`.
+`HOTKEY_VK`, `MODIFIER_TAP_MAX`, `IDLE_MS`, `BUBBLE_MS` and `UNDO_WINDOW`. Accept keys are set in
+the app (**Accept key**) and saved as `accept_keys` in the settings file.
 
 **Upgrading from Smart Keyboard or layout-hint:** TypeFlow was previously called *Smart Keyboard*
 and before that *layout-hint*. On first start it takes over settings saved under the old names and
@@ -260,10 +264,15 @@ replaces the old Start with Windows entries. You can delete the old exe.
 
 ## Privacy
 
-Keys are kept **only in memory**, only for the words currently being checked, and are cleared on a
-click, a window switch or <kbd>Enter</kbd>. Nothing you type is sent anywhere. The only typed text
-written to disk is your Custom words list: words you add, and, if you turn on **Learn new words**,
-words you rejected 4 times. You can see and remove all of them in the Custom words window.
+Keys are kept **only in memory**: at most the last 400 keys typed in the current text box, so a
+hint can cover a whole phrase and a correction can retype what came after it. They are cleared on a
+click, a window switch, <kbd>Enter</kbd>, <kbd>Tab</kbd>, an arrow key or a shortcut, and as soon
+as focus may have left the text box. If you turn on **Learn new words**, each word you reject is also
+kept in memory with its count until it's learned or TypeFlow restarts (at most 500 words; turning
+learning off clears them). Nothing you type is sent anywhere. The only typed text written to disk is
+your Custom words list: words you add, and, if you turn on **Learn new words**, words you rejected 4
+times. You can see and remove all of them in the Custom words window. Uninstalling TypeFlow keeps
+this list and your settings in `%APPDATA%\TypeFlow\`; delete that folder to remove them.
 TypeFlow has no network code at all. Auto-correct runs on your PC, using TypeFlow's word lists and
 the spellchecker built into Windows. **Auto-correct when sure** only retypes a word in a field
 TypeFlow has confirmed is an ordinary text box, through the same check as every other feature. It
@@ -276,8 +285,9 @@ To identify a field, TypeFlow reads the control's type through the Windows acces
 its name or contents. In Chrome, Edge, and Electron apps, this turns on their accessibility support.
 
 Two limits remain. A site or app that shows a password box but reports it as plain text can't be told
-apart from a real text box, and a script that moves focus inside a page can go unnoticed for up to a
-tenth of a second, the interval at which TypeFlow rechecks browsers and Electron apps.
+apart from a real text box, and a script that moves focus inside a page can go unnoticed for about a
+tenth of a second, the interval at which TypeFlow rechecks browsers and Electron apps (a little
+longer if the app is slow to answer).
 
 ## Code signing policy
 

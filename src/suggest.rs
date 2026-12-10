@@ -213,6 +213,13 @@ pub fn hide() {
             let _ = ShowWindow(HWND(raw as *mut c_void), SW_HIDE);
         }
     }
+    // the corrections came from a typed word: keep nothing once the list is gone
+    VIEW.with(|v| {
+        if let Ok(mut v) = v.try_borrow_mut() {
+            v.items = Vec::new();
+            v.selected = 0;
+        }
+    });
 }
 
 fn row_at(y: i32) -> Option<usize> {
