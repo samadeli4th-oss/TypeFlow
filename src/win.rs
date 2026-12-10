@@ -13,12 +13,15 @@
 //! re-enter the window procedure.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{Interface, VARIANT};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -82,6 +85,13 @@ const TIMER_IDLE: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_SPELL: usize = 3;
 const TIMER_TRAY: usize = 4;
+/// Checks that Windows hasn't quietly removed the hooks.
+const TIMER_HOOKS: usize = 5;
+const HOOK_CHECK_MS: u32 = 5000;
+/// Input this much newer than anything the hooks saw means they are gone.
+const HOOK_QUIET_MS: i32 = 2000;
+/// Posted to the hook thread: remove the hooks and put them back.
+const WM_HOOK_REINSTALL: u32 = WM_APP + 50;
 
 // --------------------------------------------------------------------- state ---
 struct Key {
@@ -234,11 +244,27 @@ enum Action {
     AddWord { lang: Lang, word: String },
 }
 
+/// Shared by the hook thread (keys and clicks) and the window thread
+/// (decisions, popups). Each holds it only briefly and never waits on the
+/// other while holding it.
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+// SAFETY: the only non-Send fields are HWND and HKL, plain handle values
+// that any thread may use.
+unsafe impl Send for State {}
+
+/// Thread id of the hook thread, for `WM_HOOK_REINSTALL`.
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Time (input clock) of the newest event the hooks saw.
+static LAST_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
+
 thread_local! {
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// This thread holds `STATE`: a nested `with_state` gets `None`, not a deadlock.
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the bubble paints: (suggestion, is_persian).
     static BUBBLE_TEXT: RefCell<(String, bool, theme::Theme)> = const { RefCell::new((String::new(), false, theme::Theme::DEFAULT)) };
     static FONTS: RefCell<Option<Fonts>> = const { RefCell::new(None) };
+    /// DPI of the monitor the bubble is shown on.
+    static BUBBLE_DPI: std::cell::Cell<i32> = const { std::cell::Cell::new(96) };
     /// The hidden window that owns the tray icon.
     static TRAY_WINDOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -248,7 +274,25 @@ thread_local! {
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            HOLDING.with(|h| h.set(false));
+        }
+    }
+    if HOLDING.with(|h| h.replace(true)) {
+        return None;
+    }
+    let _release = Release;
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    state.as_mut().map(f)
+}
+
+/// A window of this process: the settings panel, its dialogs, the tray menu.
+fn is_own_window(window: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid != 0 && pid == std::process::id()
 }
 
 fn post(window: HWND, msg: u32, wparam: usize, lparam: usize) {
@@ -346,7 +390,9 @@ fn current_modifiers() -> Modifiers {
     }
 }
 
-fn send_unicode(text: &str, backspaces: usize) {
+/// Returns false if Windows didn't take all of it: an app running as
+/// administrator, or the secure desktop, blocks input from TypeFlow.
+fn send_unicode(text: &str, backspaces: usize) -> bool {
     let key = |vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -376,9 +422,18 @@ fn send_unicode(text: &str, backspaces: usize) {
         inputs.push(key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
         inputs.push(key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
     }
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == inputs.len()
+}
+
+/// Retyping was blocked: what's in the field is no longer known, and the
+/// layout stays as it is.
+fn retype_failed() {
+    with_state(|s| {
+        s.pending = None;
+        s.reset();
+        s.skip_word = true;
+    });
 }
 
 // ----------------------------------------------------------------- placement ---
@@ -575,7 +630,7 @@ impl State {
             }
             self.reset();
         }
-        if panel::is_panel(hwnd) || words::owns(hwnd) || sounds::owns(hwnd) || acceptkeys::owns(hwnd) {
+        if is_own_window(hwnd) {
             self.tap_mod = None;
             return false; // keys in TypeFlow's own windows are not typing
         }
@@ -876,7 +931,7 @@ impl State {
             word: self.text_of(word_start, word_end),
         });
 
-        if tray::get(&tray::AUTO_FIX) && verdict.confidence == Confidence::Sure {
+        if tray::get(&tray::AUTO_FIX) && verdict.confidence == Confidence::Sure && fields::allows_auto_retype() {
             let action = self.convert_from(start, target, true);
             self.auto_fix = Some(AutoFix {
                 start,
@@ -995,7 +1050,7 @@ impl State {
         let intact = c.generation == self.generation
             && c.end <= self.run.len()
             && self.text_of(c.start, c.end) == c.word
-            && self.run.get(c.end).map_or(true, Key::is_sep);
+            && self.run.get(c.end).is_none_or(Key::is_sep);
         if !intact || (typed_on && self.run[c.end..].iter().all(Key::is_sep)) {
             return None;
         }
@@ -1035,10 +1090,10 @@ impl State {
         }
         let chars: Vec<char> = keys.iter().filter_map(|k| k.text(lang).chars().next()).collect();
         let (mut a, mut b) = (0, chars.len());
-        while a < b && "\"'([{«“‘".contains(chars[a]) {
+        while a < b && mapping::is_word_edge(chars[a]) {
             a += 1;
         }
-        while b > a && "\"')]}»”’.,!?:;،؛؟…".contains(chars[b - 1]) {
+        while b > a && mapping::is_word_edge(chars[b - 1]) {
             b -= 1;
         }
         let word = &chars[a..b];
@@ -1059,7 +1114,7 @@ impl State {
                 if word[0].is_ascii_uppercase() {
                     let before = self.run[..token_start].iter().rev().find(|k| !k.is_space());
                     let sentence_start =
-                        before.map_or(true, |k| k.text(k.lang).chars().last().is_some_and(|c| ".!?؟:".contains(c)));
+                        before.is_none_or(|k| k.text(k.lang).chars().last().is_some_and(|c| ".!?؟:".contains(c)));
                     if !sentence_start {
                         return None;
                     }
@@ -1071,13 +1126,17 @@ impl State {
                 }
             }
         }
+        let word: String = word.iter().collect();
+        if !userwords::can_add(lang, &word) {
+            return None; // e.g. several apostrophes, or over 32 letters
+        }
         let other: String = keys[a..b].iter().map(|k| k.text(lang.other())).collect();
         let target = SpellTarget {
             start: token_start + a,
             end: token_start + b,
             generation: self.generation,
             lang,
-            word: word.iter().collect(),
+            word,
         };
         Some((target, other))
     }
@@ -1134,7 +1193,11 @@ impl State {
         if items.is_empty() || self.bubble.is_some() || !fields::is_safe() || !self.is_current(&target) {
             return Action::None;
         }
-        if auto && items[0].confidence > AUTO_CORRECT_CONFIDENCE && self.nothing_typed_after(&target) {
+        if auto
+            && items[0].confidence > AUTO_CORRECT_CONFIDENCE
+            && self.nothing_typed_after(&target)
+            && fields::allows_auto_retype()
+        {
             let (start, lang, typed) = (target.start, target.lang, target.word.clone());
             let fixed = items[0].word.clone();
             let Some(Action::Replace { backspaces, text, .. }) = self.replace_word(start, target.end, lang, &fixed, false)
@@ -1273,6 +1336,9 @@ fn spelled_key(c: char, lang: Lang) -> Key {
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let msg = wparam.0 as u32;
+    if code == HC_ACTION as i32 {
+        LAST_HOOK_TICK.store((*(lparam.0 as *const KBDLLHOOKSTRUCT)).time, Ordering::Relaxed);
+    }
     if code == HC_ACTION as i32 && tray::active() {
         let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         // ignore keys we inject ourselves with SendInput
@@ -1281,11 +1347,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 if with_state(|s| s.on_key(k.vkCode, k.scanCode)) == Some(true) {
                     return LRESULT(1);
                 }
-            } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                if with_state(|s| s.on_key_up(k.vkCode)) == Some(true) {
+            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && with_state(|s| s.on_key_up(k.vkCode)) == Some(true) {
                     return LRESULT(1);
                 }
-            }
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -1299,8 +1363,7 @@ fn on_field_entered() {
         return;
     }
     let (window, thread) = foreground();
-    if panel::is_panel(window) || words::owns(window) || sounds::owns(window) || acceptkeys::owns(window)
-        || lang_of(unsafe { GetKeyboardLayout(layout_thread(thread)) }) == Some(Lang::En)
+    if is_own_window(window) || lang_of(unsafe { GetKeyboardLayout(layout_thread(thread)) }) == Some(Lang::En)
     {
         return;
     }
@@ -1327,6 +1390,9 @@ fn on_field_entered() {
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let msg = wparam.0 as u32;
+    if code == HC_ACTION as i32 {
+        LAST_HOOK_TICK.store((*(lparam.0 as *const MSLLHOOKSTRUCT)).time, Ordering::Relaxed);
+    }
     if code == HC_ACTION as i32 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
         let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         if !with_state(|s| s.on_own_popup(m.pt)).unwrap_or(false) {
@@ -1342,6 +1408,79 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// Runs the keyboard and mouse hooks on a thread of their own, so a busy
+/// window thread (painting, the settings panel, a slow app's accessibility
+/// reply) never delays a key long enough for Windows to drop the hook.
+/// Returns once the hooks are in place, or with the reason they aren't.
+fn start_hooks() -> Result<()> {
+    let (report, setup) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("typeflow-hooks".into()).spawn(move || unsafe {
+        let install = || -> Result<(HHOOK, HHOOK)> {
+            let instance = GetModuleHandleW(None)?;
+            let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0)?;
+            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0) {
+                Ok(mouse) => Ok((keyboard, mouse)),
+                Err(e) => {
+                    let _ = UnhookWindowsHookEx(keyboard);
+                    Err(e)
+                }
+            }
+        };
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // the thread's queue, for posts
+        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+        let mut hooks = match install() {
+            Ok(h) => {
+                let _ = report.send(Ok(()));
+                Some(h)
+            }
+            Err(e) => {
+                let _ = report.send(Err(e));
+                return;
+            }
+        };
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.0.is_null() && msg.message == WM_HOOK_REINSTALL {
+                if let Some((keyboard, mouse)) = hooks.take() {
+                    let _ = UnhookWindowsHookEx(keyboard);
+                    let _ = UnhookWindowsHookEx(mouse);
+                }
+                hooks = install().map_err(|e| eprintln!("could not put the hooks back: {e}")).ok();
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    if spawned.is_err() {
+        return Err(E_FAIL.into());
+    }
+    setup.recv().unwrap_or_else(|_| Err(E_FAIL.into()))
+}
+
+/// Windows removes a hook that once took too long, without telling anyone.
+/// If there was input the hooks never saw, put them back.
+fn check_hooks() {
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return;
+    }
+    if hooks_went_quiet(info.dwTime, LAST_HOOK_TICK.load(Ordering::Relaxed)) {
+        LAST_HOOK_TICK.store(info.dwTime, Ordering::Relaxed); // once per gap
+        let thread = HOOK_THREAD.load(Ordering::SeqCst);
+        if thread != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(thread, WM_HOOK_REINSTALL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Times are on the input clock, which wraps after 49 days.
+fn hooks_went_quiet(last_input: u32, last_seen_by_hooks: u32) -> bool {
+    last_input.wrapping_sub(last_seen_by_hooks) as i32 > HOOK_QUIET_MS
 }
 
 // -------------------------------------------------------------------- bubble ---
@@ -1366,9 +1505,10 @@ static FONTS_LOADED: std::sync::Once = std::sync::Once::new();
 pub(crate) fn load_fonts() {
     FONTS_LOADED.call_once(|| {
         for data in FONT_FILES {
+            // Windows writes the font count here, though the binding says `*const`
             let mut count = 0u32;
             unsafe {
-                AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &mut count);
+                AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &raw mut count);
             }
         }
     });
@@ -1418,16 +1558,35 @@ pub(crate) fn play_sound(kind: SoundKind) {
     match tray::sound(kind) {
         SoundChoice::None => {}
         SoundChoice::Default => play_bytes(builtin_wav(kind)),
-        SoundChoice::Custom(path) => {
-            let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-            let ok = unsafe {
-                PlaySoundW(PCWSTR(wide.as_ptr()), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT).as_bool()
-            };
-            if !ok {
-                play_bytes(builtin_wav(kind));
-            }
-        }
+        SoundChoice::Custom(path) => play_bytes(custom_wav(&path).unwrap_or(builtin_wav(kind))),
     }
+}
+
+/// Custom sounds bigger than this aren't played (the built-in one is).
+const MAX_CUSTOM_WAV: u64 = 2 * 1024 * 1024;
+
+/// A custom sound file, read once and kept: played from memory, so a missing
+/// or broken file can fall back to the built-in sound (asynchronous playback
+/// of a file name reports success before the file is even opened). A file
+/// that changes on disk is read again; each version read stays in memory,
+/// since a sound may still be playing from it.
+fn custom_wav(path: &str) -> Option<&'static [u8]> {
+    type Loaded = Vec<((String, u64, Option<std::time::SystemTime>), &'static [u8])>;
+    static LOADED: Mutex<Loaded> = Mutex::new(Vec::new());
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= MAX_CUSTOM_WAV)?;
+    let key = (path.to_string(), meta.len(), meta.modified().ok());
+    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, data)) = loaded.iter().find(|(k, _)| *k == key) {
+        return Some(data);
+    }
+    let data = std::fs::read(path).ok().filter(|d| is_wav(d))?;
+    let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+    loaded.push((key, data));
+    Some(data)
+}
+
+fn is_wav(data: &[u8]) -> bool {
+    data.len() > 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE"
 }
 
 /// The data must outlive the playback.
@@ -1437,12 +1596,20 @@ fn play_bytes(sound: &'static [u8]) {
     }
 }
 
+/// The bubble's fonts at the DPI of the monitor it's on (`BUBBLE_DPI`),
+/// made again when it moves to a monitor with another scale.
 fn with_fonts<R>(f: impl FnOnce(&Fonts) -> R) -> R {
+    let dpi = BUBBLE_DPI.with(std::cell::Cell::get);
     FONTS.with(|cell| {
         let mut slot = cell.borrow_mut();
+        if let Some(old) = slot.take_if(|fonts| fonts.dpi != dpi) {
+            unsafe {
+                let _ = DeleteObject(old.fa);
+                let _ = DeleteObject(old.en);
+            }
+        }
         let fonts = slot.get_or_insert_with(|| unsafe {
             load_fonts();
-            let dpi = GetDpiForSystem() as i32;
             // ClearType: the bubble is solid, so sub-pixel text is fine
             let make = |px: i32, face: PCWSTR| {
                 CreateFontW(-(px * dpi / 96), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32,
@@ -1485,11 +1652,12 @@ fn show_bubble(window: HWND, text: &str, target: Lang, start: usize, candidate: 
     BUBBLE_TEXT.with(|b| *b.borrow_mut() = (text.to_string(), rtl, theme));
     theme::apply(window, &theme);
     unsafe {
-        let (width, height) = bubble_size(text, rtl);
         // A growing bubble keeps the caret position it first appeared at, so
         // it doesn't jump around; only its size changes.
         let existing = with_state(|s| s.bubble.as_ref().map(|b| b.caret)).flatten();
         let caret = existing.unwrap_or_else(caret_rect);
+        BUBBLE_DPI.with(|d| d.set(crate::ui::dpi_at(POINT { x: caret.left, y: caret.bottom })));
+        let (width, height) = bubble_size(text, rtl);
         // the text on screen is in the layout that was typed, i.e. not `target`
         let rtl_text = target == Lang::En;
         let (x, y) = place_bubble(caret, width, height, work_area(caret), rtl_text);
@@ -1607,7 +1775,10 @@ fn perform(window: HWND, action: Action) {
         Action::Convert { backspaces, text, switch_to, auto } => {
             hide_spell(window);
             hide_bubble(window);
-            send_unicode(&text, backspaces);
+            if !send_unicode(&text, backspaces) {
+                retype_failed();
+                return;
+            }
             if let Some((hkl, target_window)) = switch_to {
                 unsafe {
                     let _ = PostMessageW(target_window, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl.0 as isize));
@@ -1635,7 +1806,10 @@ fn perform(window: HWND, action: Action) {
         Action::HideSpell => hide_spell(window),
         Action::Replace { backspaces, text, auto } => {
             hide_spell(window);
-            send_unicode(&text, backspaces);
+            if !send_unicode(&text, backspaces) {
+                retype_failed();
+                return;
+            }
             if auto {
                 play_sound(SoundKind::AutoCorrect);
             }
@@ -1695,7 +1869,9 @@ fn sync_spell() {
         s.generation += 1;
         if on {
             let window = s.window;
-            s.spell_service.get_or_insert_with(|| spell::Service::start(window, WM_APP_SPELL)).wake();
+            s.spell_service
+                .get_or_insert_with(|| spell::Service::start(window, WM_APP_SPELL))
+                .wake(spell_enabled(Lang::En), spell_enabled(Lang::Fa));
         } else if let Some(service) = &s.spell_service {
             service.unload();
         }
@@ -1714,7 +1890,7 @@ fn warm_spell_if_enabled() {
         if s.spell_service.is_none() {
             let window = s.window;
             let service = spell::Service::start(window, WM_APP_SPELL);
-            service.wake();
+            service.wake(spell_enabled(Lang::En), spell_enabled(Lang::Fa));
             s.spell_service = Some(service);
         }
     });
@@ -1853,6 +2029,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             }
             return LRESULT(0);
         }
+        if msg == WM_TIMER && wparam.0 == TIMER_HOOKS {
+            check_hooks();
+            return LRESULT(0);
+        }
         if msg != 0 && msg == EXIT_REQUEST.with(|t| t.get()) {
             tray_command(window, tray::CMD_EXIT);
             return LRESULT(0);
@@ -1912,7 +2092,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
                 return LRESULT(0);
             }
             let action = with_state(|s| {
-                let finished = s.run.last().map_or(true, |k| k.is_sep());
+                let finished = s.run.last().is_none_or(|k| k.is_sep());
                 if finished || !tray::get(&tray::ENABLED) || !fields::is_safe() {
                     Action::None
                 } else {
@@ -2016,7 +2196,9 @@ pub fn run() -> Result<()> {
         tray::apply(&saved);
         settings::ensure_saved(&saved);
         userwords::load();
-        sync_autostart(saved.start_with_windows); // also refreshes the exe path
+        if settings::loaded() {
+            sync_autostart(saved.start_with_windows); // also refreshes the exe path
+        }
 
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // COM is needed for the accessibility caret lookup (Chrome, Electron)
@@ -2057,8 +2239,7 @@ pub fn run() -> Result<()> {
         if en_hkl.is_none() || fa_hkl.is_none() {
             println!("warning: install both the English and Persian keyboards in Windows settings.");
         }
-        STATE.with(|s| {
-            *s.borrow_mut() = Some(State {
+        *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(State {
                 window,
                 run: Vec::new(),
                 foreground: HWND::default(),
@@ -2083,11 +2264,13 @@ pub fn run() -> Result<()> {
                 spell_barrier: 0,
                 auto_fix: None,
                 undone: None,
-            })
         });
 
-        let _kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0)?;
-        let _mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0)?;
+        let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let _ = GetLastInputInfo(&mut info);
+        LAST_HOOK_TICK.store(info.dwTime, Ordering::Relaxed);
+        start_hooks()?;
+        SetTimer(tray_window, TIMER_HOOKS, HOOK_CHECK_MS, None);
         fields::start(window, WM_APP_FIELD);
 
         // Debug builds: SMART_KEYBOARD_DEMO="سلام" shows that hint at startup,
@@ -2471,6 +2654,13 @@ mod tests {
     }
 
     #[test]
+    fn spelling_skips_words_that_could_not_be_added_to_the_dictionary() {
+        assert_eq!(spell_word("rock'n'roll "), None);
+        assert_eq!(spell_word(&format!("{} ", "a".repeat(33))), None);
+        assert_eq!(spell_word("recieve "), Some("recieve".into()));
+    }
+
+    #[test]
     fn spelling_skips_what_is_not_a_plain_word() {
         for typed in ["recieve", "a@example.com ", "example.com/page ", "abc123 ", "NASA ", "camelCase ", "my Tehran ", "ab "] {
             assert_eq!(spell_word(typed), None, "{typed}");
@@ -2547,6 +2737,19 @@ mod tests {
         let fix = st.fresh_auto_fix().expect("undoable");
         assert!(fix.spelling.is_some());
         assert_eq!(fix.candidate.map(|c| c.word).as_deref(), Some("recieve"));
+    }
+
+    #[test]
+    fn a_box_that_suggests_as_you_type_only_gets_the_list() {
+        fields::set_safe_for_test(Some(true));
+        fields::set_retype_for_test(false);
+        let mut st = state();
+        let target = typo_target(&mut st, "recieve ");
+        let action = st.spell_result(target, one("receive", 0.97), true);
+        fields::set_safe_for_test(None);
+        assert!(matches!(action, Action::ShowSpell { .. }), "no automatic retype");
+        assert_eq!(st.text_of(0, st.run.len()), "recieve ");
+        assert!(st.auto_fix.is_none());
     }
 
     #[test]
@@ -2909,6 +3112,46 @@ mod tests {
         let right_monitor = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
         // Persian near that monitor's left edge: extends right, not onto the other monitor
         assert_eq!(place_bubble(caret(1950, 300), W, H, right_monitor, true), (1950, 326));
+    }
+
+    #[test]
+    fn hooks_count_as_gone_only_after_a_gap() {
+        assert!(!hooks_went_quiet(1000, 1000));
+        assert!(!hooks_went_quiet(2500, 1000), "a short gap is normal");
+        assert!(hooks_went_quiet(3500, 1000));
+        assert!(!hooks_went_quiet(1000, 3500), "the hooks saw something newer");
+        assert!(hooks_went_quiet(1500, u32::MAX - 1000), "across the wrap of the clock");
+    }
+
+    #[test]
+    fn our_own_windows_are_recognized_by_process() {
+        assert!(!is_own_window(HWND::default()));
+        assert!(!is_own_window(unsafe { GetDesktopWindow() }));
+    }
+
+    #[test]
+    fn a_nested_state_borrow_gets_none_instead_of_waiting() {
+        // without a State: None, and the lock is free again afterwards
+        assert!(with_state(|_| ()).is_none());
+        assert!(HOLDING.with(|h| !h.get()));
+    }
+
+    #[test]
+    fn a_custom_sound_is_read_once_and_must_be_a_wav() {
+        let dir = std::env::temp_dir().join(format!("typeflow-sound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("ding.wav");
+        std::fs::write(&wav, LAYOUT_WAV).unwrap();
+        let path = wav.to_str().unwrap();
+        let first = custom_wav(path).expect("a valid WAV");
+        assert_eq!(first, LAYOUT_WAV);
+        assert!(std::ptr::eq(first, custom_wav(path).unwrap()), "kept in memory");
+
+        std::fs::write(&wav, b"not a sound at all").unwrap();
+        assert!(custom_wav(path).is_none(), "not a WAV: the built-in sound plays");
+        assert!(custom_wav(dir.join("missing.wav").to_str().unwrap()).is_none());
+        assert!(custom_wav(dir.to_str().unwrap()).is_none(), "a folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::panel::{self, palette, text, Canvas, Palette};
 use crate::settings::{self, AcceptKey};
 use crate::theme::Theme;
 use crate::tray;
+use crate::ui::{px, handle, inside, client_size};
 
 // Sizes are at 96 DPI.
 const WIDTH: i32 = 380;
@@ -37,10 +38,6 @@ const REMOVE_W: i32 = 30;
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-
-fn px(v: i32, dpi: i32) -> i32 {
-    v * dpi / 96
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
@@ -222,10 +219,6 @@ fn view<R>(f: impl FnOnce(&mut View) -> R) -> R {
     VIEW.with(|v| f(&mut v.borrow_mut()))
 }
 
-fn handle(raw: isize) -> HWND {
-    HWND(raw as *mut c_void)
-}
-
 fn with_fonts<R>(dpi: i32, f: impl FnOnce(&Fonts) -> R) -> R {
     FONTS.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -291,10 +284,6 @@ fn visible_rows(list: &RECT, dpi: i32) -> usize {
     ((list.bottom - list.top) / px(ROW, dpi).max(1)).max(1) as usize
 }
 
-fn inside(r: &RECT, x: i32, y: i32) -> bool {
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
-}
-
 fn hit_at(x: i32, y: i32, w: i32, h: i32) -> Option<Hit> {
     let (dpi, top, count) = view(|v| (v.dpi, v.top, v.items.len()));
     let l = layout(w, h, dpi);
@@ -318,20 +307,9 @@ fn hit_at(x: i32, y: i32, w: i32, h: i32) -> Option<Hit> {
     None
 }
 
-fn client_size(window: HWND) -> (i32, i32) {
-    let mut r = RECT::default();
-    let _ = unsafe { GetClientRect(window, &mut r) };
-    (r.right, r.bottom)
-}
-
 // ---------------------------------------------------------------- public API ---
 
 /// True if `window` is this window, so the keyboard hook leaves it alone.
-pub fn owns(window: HWND) -> bool {
-    let raw = view(|v| v.hwnd);
-    raw != 0 && raw == window.0 as isize
-}
-
 fn is_open() -> bool {
     let raw = view(|v| v.hwnd);
     raw != 0 && unsafe { IsWindowVisible(handle(raw)) }.as_bool()
@@ -669,7 +647,8 @@ unsafe extern "system" fn acceptkeys_proc(window: HWND, msg: u32, wparam: WPARAM
                         remove_item(window, i);
                     }
                 }
-                _ => {}
+                // Alt+F4, Alt+Space and F10 work as in any window
+                _ => return DefWindowProcW(window, msg, wparam, lparam),
             }
             return LRESULT(0);
         }
@@ -681,6 +660,7 @@ unsafe extern "system" fn acceptkeys_proc(window: HWND, msg: u32, wparam: WPARAM
                 apply_record_outcome(window, outcome);
                 return LRESULT(0);
             }
+            return DefWindowProcW(window, msg, wparam, lparam);
         }
         WM_KILLFOCUS => {
             if view(|v| v.recorder.recording) {
@@ -719,10 +699,8 @@ fn draw_shapes(canvas: &mut Canvas, v: &View, c: &Palette, l: &Layout) {
     } else if v.pressed == Some(Hit::Add) {
         canvas.round_rect(ax, ay, aw, ah, f(6), c.pressed, None);
         canvas.round_rect(ax, ay, aw, ah, f(6), c.line, Some(f(1).max(1.0)));
-    } else if v.hover == Some(Hit::Add) {
-        canvas.round_rect(ax, ay, aw, ah, f(6), c.hover, None);
-        canvas.round_rect(ax, ay, aw, ah, f(6), c.line, Some(f(1).max(1.0)));
     } else {
+        // the same with or without the pointer on it
         canvas.round_rect(ax, ay, aw, ah, f(6), c.hover, None);
         canvas.round_rect(ax, ay, aw, ah, f(6), c.line, Some(f(1).max(1.0)));
     }

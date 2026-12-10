@@ -283,9 +283,15 @@ your Custom words list: words you add, and, if you turn on **Learn new words**, 
 times. You can see and remove all of them in the Custom words window. When you uninstall
 TypeFlow, it asks whether to delete this list and your settings in `%APPDATA%\TypeFlow\` too.
 TypeFlow has no network code at all. Auto-correct runs on your PC, using TypeFlow's word lists and
-the spellchecker built into Windows. **Auto-correct when sure** only retypes a word in a field
-TypeFlow has confirmed is an ordinary text box, through the same check as every other feature. It
-keeps the word it replaced in memory so the fix can be undone, and clears it along with the rest.
+the Windows spelling service. Windows passes each word it is asked about to the spellchecker
+installed for that language: on a standard Windows install that is Microsoft's own, but a
+spellchecker program you install yourself can register to take its place. **Auto-correct when sure**
+only retypes a word in a field TypeFlow has confirmed is an ordinary text box, through the same
+check as every other feature. It keeps the word it replaced in memory so the fix can be undone, and
+clears it along with the rest. **Auto-fix when sure** and **Auto-correct when sure** never retype on
+their own in boxes that suggest as you type (search and address boxes, combo boxes, the browser's
+own bars), since a highlighted suggestion there would swallow the first Backspace. They show the
+hint or the list instead.
 
 TypeFlow only reads keys in a control it has confirmed is an ordinary text box. Password, number and
 terminal input is ignored, and so is any control that can't be identified. Digits are never recorded

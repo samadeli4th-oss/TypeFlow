@@ -13,10 +13,10 @@
 //! list entry `می‌خوام`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
-use crate::mapping::{is_persian_char, normalize_fa};
+use crate::mapping::{self, is_persian_char, normalize_fa};
 use crate::userwords;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,14 +123,37 @@ pub fn is_ready() -> bool {
     LEXICONS.get().is_some()
 }
 
+/// Failed builds of the word lists so far.
+static WARM_FAILURES: AtomicU8 = AtomicU8::new(0);
+/// After this many failed builds, stop trying for this session.
+const MAX_WARM_FAILURES: u8 = 3;
+
 /// Starts building the word lists on a background thread if not ready yet.
 pub fn warm() {
-    if is_ready() || WARMING.swap(true, Ordering::AcqRel) {
+    if !is_ready() {
+        start_warming(&WARMING, &WARM_FAILURES, || {
+            let _ = lexicons();
+        });
+    }
+}
+
+/// Runs `build` on its own thread unless one is running. If the thread can't
+/// start or `build` panics, the flag is cleared so a later call tries again.
+fn start_warming(warming: &'static AtomicBool, failures: &'static AtomicU8, build: fn()) {
+    if failures.load(Ordering::Acquire) >= MAX_WARM_FAILURES || warming.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new().name("typeflow-lexicon".into()).spawn(|| {
-        let _ = lexicons();
+    let spawned = std::thread::Builder::new().name("typeflow-lexicon".into()).spawn(move || {
+        if std::panic::catch_unwind(build).is_err() {
+            failures.fetch_add(1, Ordering::AcqRel);
+        }
+        warming.store(false, Ordering::Release);
     });
+    if let Err(e) = spawned {
+        eprintln!("could not start building the word lists: {e}");
+        failures.fetch_add(1, Ordering::AcqRel);
+        warming.store(false, Ordering::Release);
+    }
 }
 
 /// (English, Persian). Built on first use from the word lists embedded in the exe.
@@ -146,7 +169,7 @@ pub fn lexicons() -> &'static (Lexicon, Lexicon) {
 // ----------------------------------------------------------------- cleaning ---
 
 fn fa_key(s: &str) -> String {
-    normalize_fa(s).replace('\u{200c}', "")
+    mapping::word_key(Lang::Fa, s)
 }
 
 /// `[a-z]+('[a-z]+)?`
@@ -160,19 +183,16 @@ pub(crate) fn is_english_word(s: &str) -> bool {
 
 /// English form used for lookup; empty if the keys can't form an English word.
 fn clean_en(s: &str) -> String {
-    let lower = s.to_lowercase();
-    let trimmed = lower
-        .trim_end_matches(|c| ".,!?:\"".contains(c))
-        .trim_start_matches(|c| "\"(".contains(c));
-    if is_english_word(trimmed) {
-        trimmed.to_string()
+    let key = mapping::word_key(Lang::En, mapping::trim_word(s));
+    if is_english_word(&key) {
+        key
     } else {
         String::new()
     }
 }
 
 fn clean_fa(s: &str) -> String {
-    fa_key(s.trim_matches(|c| ".،؛:!؟?«»()[]-_/\\\"'".contains(c)))
+    fa_key(mapping::trim_word(s))
 }
 
 /// The form a word is looked up by.
@@ -335,6 +355,7 @@ pub fn decide_phrase(words: &[(&str, &str)], typed: Lang, context: Option<Lang>)
     }
 
     let confidence = match decide(words[last].0, words[last].1, typed, context) {
+        Some(v) if v.confidence == Confidence::Sure && !leans_other_way(&ev[first..last]) => Confidence::Unsure,
         Some(v) => v.confidence,
         None => {
             let sum: f64 = ev[first..].iter().sum();
@@ -346,6 +367,13 @@ pub fn decide_phrase(words: &[(&str, &str)], typed: Lang, context: Option<Lang>)
         }
     };
     Some(PhraseVerdict { first, confidence, target: typed.other() })
+}
+
+/// A sure verdict is about the newest word. It covers the words before it
+/// only if each of them leans toward the other layout too; otherwise the
+/// phrase is offered as a hint, never retyped without asking.
+fn leans_other_way(earlier: &[f64]) -> bool {
+    earlier.iter().all(|&e| e > 0.0)
 }
 
 // -------------------------------------------------------------------- tests ---
@@ -524,4 +552,39 @@ mod tests {
             println!("  -> phrase {:?}\n", phrase(&words, lang));
         }
     }
+
+    #[test]
+    fn a_sure_word_covers_earlier_words_only_if_they_lean_the_same_way() {
+        assert!(leans_other_way(&[]));
+        assert!(leans_other_way(&[0.5, 2.0]));
+        assert!(!leans_other_way(&[2.0, -0.3]), "a word leaning toward the typed layout");
+        assert!(!leans_other_way(&[0.0]), "no evidence either way");
+    }
+
+
+    #[test]
+    fn a_failed_warm_up_can_be_tried_again_a_few_times() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        static FAILURES: AtomicU8 = AtomicU8::new(0);
+        static RUNS: AtomicU8 = AtomicU8::new(0);
+        let wait = || {
+            for _ in 0..500 {
+                if !FLAG.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("warm-up never finished");
+        };
+        let failing: fn() = || {
+            RUNS.fetch_add(1, Ordering::AcqRel);
+            panic!("build failed");
+        };
+        for _ in 0..5 {
+            start_warming(&FLAG, &FAILURES, failing);
+            wait();
+        }
+        assert_eq!(RUNS.load(Ordering::Acquire), MAX_WARM_FAILURES, "retried, then given up");
+    }
+
 }

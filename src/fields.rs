@@ -17,7 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
 use windows::core::{IUnknown, Interface, BSTR, GUID, HRESULT, VARIANT};
 use windows::Win32::Foundation::*;
@@ -58,6 +58,8 @@ const POLL_MS: u32 = 100;
 
 const STATE_FOCUSED: i32 = 0x0000_0004;
 const STATE_PROTECTED: i32 = 0x2000_0000;
+/// Opens a list while typing: autocomplete boxes, comboboxes, address bars.
+const STATE_HASPOPUP: i32 = 0x4000_0000;
 const ROLE_WINDOW: i32 = 0x09;
 const ROLE_CLIENT: i32 = 0x0A;
 const ROLE_DOCUMENT: i32 = 0x0F;
@@ -107,6 +109,8 @@ static SAFE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SAFE_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 /// The control that confirmation is for.
 static SAFE_CONTROL: AtomicIsize = AtomicIsize::new(0);
+/// The confirmed control may be retyped without asking (see `Field::retype`).
+static SAFE_RETYPE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static TARGET: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
@@ -117,6 +121,48 @@ thread_local! {
     static LAST_SAFE: Cell<bool> = const { Cell::new(false) };
     static IN_CHECK: Cell<bool> = const { Cell::new(false) };
     static UIA: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+    /// The browser element the last full check confirmed (see `quick_check`).
+    static QUICK: RefCell<Option<Quick>> = const { RefCell::new(None) };
+}
+
+/// A full check of a browser walks the accessibility tree twice across
+/// processes (~40 ms), ten times a second. When nothing has moved, it is
+/// enough to ask the element found last time whether it still has focus and
+/// to read its type again (~4 ms). This remembers that element. It is only
+/// ever a shortcut to the same answer: a focus event, another window, other
+/// page windows, or the element or its container losing focus all mean a full
+/// check, and so does every `FULL_CHECK_EVERY`th poll.
+struct Quick {
+    at: QuickKey,
+    polls: u32,
+    /// The browser's container (the web view) that was focused when the
+    /// element was found inside the page: if the browser's own bars take
+    /// focus, it loses it.
+    container: Option<(IAccessible, VARIANT)>,
+    window: HWND,
+    child: i32,
+    element: IAccessible,
+    id: VARIANT,
+    chrome: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct QuickKey {
+    epoch: u64,
+    foreground: isize,
+    pages: Vec<isize>,
+}
+
+const FULL_CHECK_EVERY: u32 = 10;
+
+/// Whether the element remembered at `then`, after `polls` quick checks, may
+/// be checked again quickly at `now`.
+fn quick_applies(then: &QuickKey, polls: u32, now: &QuickKey) -> bool {
+    then == now && polls + 1 < FULL_CHECK_EVERY
+}
+
+fn forget_quick() {
+    QUICK.with(|q| q.borrow_mut().take());
 }
 
 struct CheckGuard;
@@ -143,6 +189,7 @@ impl Drop for CheckGuard {
 #[cfg(test)]
 thread_local! {
     static SAFE_FOR_TEST: Cell<Option<bool>> = const { Cell::new(None) };
+    static RETYPE_FOR_TEST: Cell<bool> = const { Cell::new(true) };
     static POKES_FOR_TEST: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -154,6 +201,12 @@ pub fn pokes_for_test() -> u32 {
 #[cfg(test)]
 pub fn set_safe_for_test(safe: Option<bool>) {
     SAFE_FOR_TEST.with(|s| s.set(safe));
+    RETYPE_FOR_TEST.with(|r| r.set(true));
+}
+
+#[cfg(test)]
+pub fn set_retype_for_test(retype: bool) {
+    RETYPE_FOR_TEST.with(|r| r.set(retype));
 }
 
 /// True only while the focused control is confirmed to be an ordinary text box.
@@ -177,6 +230,17 @@ pub fn is_safe_for(foreground: isize, control: isize) -> bool {
         && SAFE_CONTROL.load(Ordering::SeqCst) == control
 }
 
+/// `is_safe`, and the control is one TypeFlow may retype on its own (auto-fix,
+/// auto-correct). Boxes that suggest as you type are left alone: their
+/// selected completion would eat the first Backspace.
+pub fn allows_auto_retype() -> bool {
+    #[cfg(test)]
+    if let Some(safe) = SAFE_FOR_TEST.with(Cell::get) {
+        return safe && RETYPE_FOR_TEST.with(Cell::get);
+    }
+    is_safe() && SAFE_RETYPE.load(Ordering::SeqCst)
+}
+
 /// The control with keyboard focus in `thread`. Doesn't wait on the other app.
 pub fn focused_control(thread: u32) -> isize {
     unsafe {
@@ -195,6 +259,10 @@ struct Field {
     number: bool,
     /// Keys may be read here.
     safe: bool,
+    /// Safe, and text may be retyped here without the user asking: not a box
+    /// that completes or suggests as you type (combo boxes, search and
+    /// address boxes, the browser's own bars).
+    retype: bool,
 }
 
 /// What could be learned about a control. Never its name or contents.
@@ -210,6 +278,8 @@ struct Facts<'a> {
     /// The browser marks it as editable (rich text editors on web pages).
     editable: bool,
     terminal: bool,
+    /// Part of a combo box, or of the browser's own window (address and find bars).
+    suggests: bool,
 }
 
 fn classify(f: &Facts) -> Field {
@@ -219,11 +289,11 @@ fn classify(f: &Facts) -> Field {
         && (f.role == Some(ROLE_SPIN_BUTTON) || f.number_edit || matches!(f.input_type, Some("number" | "tel")));
     let plain_type = matches!(f.input_type, None | Some("text" | "search" | "url" | "email"));
     let text_box = f.role == Some(ROLE_TEXT) || (f.role.is_some() && (f.editor || f.editable));
-    Field {
-        password,
-        number,
-        safe: f.state.is_some() && text_box && plain_type && !password && !number && !f.terminal,
-    }
+    let safe = f.state.is_some() && text_box && plain_type && !password && !number && !f.terminal;
+    let suggests = f.suggests
+        || f.state.is_some_and(|s| s & STATE_HASPOPUP != 0)
+        || matches!(f.input_type, Some("search" | "url"));
+    Field { password, number, safe, retype: safe && !suggests }
 }
 
 /// What UI Automation could learn about a control's type and state. Never its
@@ -250,12 +320,11 @@ fn classify_uia(u: &UiaFacts) -> Field {
         _ => None,
     };
     let role = u.control_type.map(|ct| {
-        if ct == UIA_EditControlTypeId && u.is_read_only != Some(true) {
-            ROLE_TEXT
-        } else if ct == UIA_ComboBoxControlTypeId
+        let editable_box = ct == UIA_EditControlTypeId && u.is_read_only != Some(true);
+        let editable_combo = ct == UIA_ComboBoxControlTypeId
             && u.is_value_available == Some(true)
-            && u.is_read_only == Some(false)
-        {
+            && u.is_read_only == Some(false);
+        if editable_box || editable_combo {
             ROLE_TEXT
         } else if ct == UIA_SpinnerControlTypeId {
             ROLE_SPIN_BUTTON
@@ -278,6 +347,7 @@ fn classify_uia(u: &UiaFacts) -> Field {
         editor: EDITOR_CLASSES.contains(&u.win_class),
         editable: false,
         terminal,
+        suggests: u.control_type == Some(UIA_ComboBoxControlTypeId),
     })
 }
 
@@ -285,6 +355,15 @@ fn classify_uia(u: &UiaFacts) -> Field {
 /// RootView or WebView) rather than a focused leaf control like the address bar.
 fn is_browser_container_role(role: Option<i32>, editable: bool) -> bool {
     !editable && matches!(role, None | Some(ROLE_WINDOW | ROLE_CLIENT | ROLE_PANE | ROLE_DOCUMENT | ROLE_GROUPING))
+}
+
+/// Whether an element with these ancestors is part of a web page: a document
+/// comes before the window. The browser's own bars have none.
+fn inside_document(ancestors: impl Iterator<Item = Option<i32>>) -> bool {
+    ancestors
+        .take(64)
+        .take_while(|&role| role != Some(ROLE_WINDOW))
+        .any(|role| role == Some(ROLE_DOCUMENT))
 }
 
 /// Whether IAccessible2's `class:a b;` attribute includes `name`.
@@ -429,7 +508,7 @@ unsafe extern "system" fn on_focus(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object:
         Some(acc) => {
             let fg_class = class_name(foreground);
             let is_browser = POLLED_CLASSES.contains(&fg_class.as_str()) || !pages_of(foreground).is_empty();
-            let (field, unique, is_editor) = inspect(hwnd, &acc, &id);
+            let (field, unique, is_editor) = inspect(hwnd, &acc, &id, false);
             if !is_browser && !field.safe && !field.password && !field.number && !is_terminal_window(hwnd, &fg_class) {
                 if let Some((uia_field, uia_key)) = uia_focused(foreground, false) {
                     publish(foreground, uia_field, uia_key, epoch);
@@ -513,8 +592,14 @@ unsafe fn check_focus_at_unguarded(epoch: u64) -> bool {
     }
     let pages = pages_of(foreground);
     if !pages.is_empty() {
-        return check_chromium_focus(foreground, &pages, epoch);
+        let key = QuickKey { epoch, foreground: foreground.0 as isize, pages: pages.iter().map(|p| p.0 as isize).collect() };
+        if quick_check(foreground, &key) {
+            return true;
+        }
+        forget_quick();
+        return check_chromium_focus(foreground, &pages, key);
     }
+    forget_quick();
     let fg_class = class_name(foreground);
     let is_browser = POLLED_CLASSES.contains(&fg_class.as_str());
     let thread = GetWindowThreadProcessId(foreground, None);
@@ -529,7 +614,7 @@ unsafe fn check_focus_at_unguarded(epoch: u64) -> bool {
         .map(|(element, id, child)| (owner_of(&element).unwrap_or(focused), child, element, id))
         .or_else(|| client_object(focused).map(|acc| (focused, 0, acc, VARIANT::from(0i32))));
     if let Some((window, child, acc, id)) = msaa {
-        let (field, unique, is_editor) = inspect(window, &acc, &id);
+        let (field, unique, is_editor) = inspect(window, &acc, &id, false);
         if !is_browser && !field.safe && !field.password && !field.number && !is_terminal_window(window, &fg_class) {
             if let Some((uia_field, uia_key)) = uia_focused(foreground, false) {
                 publish(foreground, uia_field, uia_key, epoch);
@@ -556,7 +641,43 @@ unsafe fn check_focus_at_unguarded(epoch: u64) -> bool {
 /// (`Chrome_WidgetWin_1`), while web pages live inside `Chrome_RenderWidgetHostHWND`
 /// children (`pages`). Checking `Chrome_RenderWidgetHostHWND` first without
 /// verifying `STATE_FOCUSED` would let an unfocused page shadow the address bar.
-unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> bool {
+/// Checks again the element the last full check found, if nothing has moved
+/// since. False means a full check is needed.
+unsafe fn quick_check(foreground: HWND, now: &QuickKey) -> bool {
+    let Some((container, window, child, element, id, chrome)) = QUICK.with(|q| {
+        let mut q = q.borrow_mut();
+        let quick = q.as_mut()?;
+        if !quick_applies(&quick.at, quick.polls, now) {
+            return None;
+        }
+        quick.polls += 1;
+        Some((quick.container.clone(), quick.window, quick.child, quick.element.clone(), quick.id.clone(), quick.chrome))
+    }) else {
+        return false;
+    };
+    if container.is_some_and(|(acc, id)| !is_focused(&acc, &id)) || !is_focused(&element, &id) {
+        return false;
+    }
+    report(foreground, window, child, &element, &id, now.epoch, chrome);
+    true
+}
+
+unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], key: QuickKey) -> bool {
+    let epoch = key.epoch;
+    let remember = |container: Option<(IAccessible, VARIANT)>, window, child, element: &IAccessible, id: &VARIANT, chrome| {
+        QUICK.with(|q| {
+            *q.borrow_mut() = Some(Quick {
+                at: key.clone(),
+                polls: 0,
+                container,
+                window,
+                child,
+                element: element.clone(),
+                id: id.clone(),
+                chrome,
+            })
+        });
+    };
     let mut fg_container: Option<(HWND, i32, IAccessible, VARIANT)> = None;
     if let Some((element, id, child)) = focused_in(foreground) {
         if is_focused(&element, &id) {
@@ -565,7 +686,10 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> 
             let editable = extra.as_ref().is_some_and(|ia2| ia2.editable);
             if !is_browser_container_role(role, editable) {
                 let owner = owner_of(&element).unwrap_or(foreground);
-                report(foreground, owner, child, &element, &id, epoch);
+                // the top window also answers for boxes inside web pages
+                let chrome = !inside_document(ancestor_roles(&element));
+                report(foreground, owner, child, &element, &id, epoch, chrome);
+                remember(None, owner, child, &element, &id, chrome);
                 return true;
             }
             fg_container = Some((foreground, child, element, id));
@@ -574,7 +698,12 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> 
     for &page in pages {
         if let Some((element, id, child)) = focused_in(page) {
             if is_focused(&element, &id) {
-                report(foreground, page, child, &element, &id, epoch);
+                report(foreground, page, child, &element, &id, epoch, false);
+                // without a focused container, the browser's bars taking
+                // focus can't be noticed quickly: always check fully
+                if let Some((_, _, container, container_id)) = &fg_container {
+                    remember(Some((container.clone(), container_id.clone())), page, child, &element, &id, false);
+                }
                 return true;
             }
         }
@@ -585,14 +714,21 @@ unsafe fn check_chromium_focus(foreground: HWND, pages: &[HWND], epoch: u64) -> 
     // inside Chrome_RenderWidgetHostHWND, which needs IAccessible2 for `tel`
     // and `xterm-helper-textarea`).
     if let Some((uia_field, uia_key)) = uia_focused(foreground, false) {
-        publish(foreground, uia_field, uia_key, epoch);
+        publish(foreground, Field { retype: false, ..uia_field }, uia_key, epoch);
         return true;
     }
     if let Some((window, child, element, id)) = fg_container {
-        report(foreground, window, child, &element, &id, epoch);
+        report(foreground, window, child, &element, &id, epoch, true);
         return true;
     }
     false
+}
+
+/// The roles of the elements around `element`, nearest first. Roles only.
+unsafe fn ancestor_roles(element: &IAccessible) -> impl Iterator<Item = Option<i32>> {
+    let parent = |acc: &IAccessible| acc.accParent().ok().and_then(|d| d.cast::<IAccessible>().ok());
+    std::iter::successors(parent(element), move |acc| parent(acc))
+        .map(|acc| unsafe { element_role(&acc, &VARIANT::from(0i32), None) })
 }
 
 /// The window that really holds an accessible element.
@@ -603,9 +739,20 @@ unsafe fn owner_of(element: &IAccessible) -> Option<HWND> {
 }
 
 unsafe fn not_safe() {
+    forget_quick();
     SAFE_EPOCH.store(0, Ordering::SeqCst);
-    LAST_SAFE.with(|s| s.set(false));
-    send(0);
+    let was_safe = LAST_SAFE.with(|s| s.replace(false));
+    if should_notify(0, false, was_safe) {
+        send(0);
+    }
+}
+
+/// The window thread only hears about a check that changed something: a
+/// field entered or left, or keys becoming safe or unsafe to read. Repeated
+/// checks of the same field (browsers are checked every tenth of a second)
+/// stay quiet. Losing safety is always reported, so text is dropped at once.
+fn should_notify(flags: usize, safe: bool, was_safe: bool) -> bool {
+    flags != 0 || safe != was_safe
 }
 
 unsafe fn send(flags: usize) {
@@ -690,7 +837,7 @@ unsafe fn class_name(window: HWND) -> String {
 
 /// What kind of field this is, its IAccessible2 id if it has one, and whether
 /// its window is in `EDITOR_CLASSES`.
-unsafe fn inspect(window: HWND, acc: &IAccessible, id: &VARIANT) -> (Field, Option<i32>, bool) {
+unsafe fn inspect(window: HWND, acc: &IAccessible, id: &VARIANT, chrome: bool) -> (Field, Option<i32>, bool) {
     let state = acc.get_accState(id).ok().and_then(|v| i32::try_from(&v).ok());
     let extra = accessible2(acc);
     let role = element_role(acc, id, extra.as_ref());
@@ -711,6 +858,7 @@ unsafe fn inspect(window: HWND, acc: &IAccessible, id: &VARIANT) -> (Field, Opti
         terminal: TERMINAL_CLASSES.contains(&class.as_str())
             || TERMINAL_CLASSES.contains(&root.as_str())
             || has_class(attributes, WEB_TERMINAL_CLASS),
+        suggests: chrome || class_name(GetParent(window).unwrap_or_default()).contains("ComboBox"),
     });
     (field, extra.as_ref().map(|ia2| ia2.unique_id), is_editor)
 }
@@ -726,8 +874,9 @@ unsafe fn msaa_key(window: HWND, child: i32, unique: Option<i32>, is_editor: boo
     }
 }
 
-unsafe fn report(foreground: HWND, window: HWND, child: i32, acc: &IAccessible, id: &VARIANT, epoch: u64) {
-    let (field, unique, is_editor) = inspect(window, acc, id);
+/// `chrome`: the control is part of the browser itself, not a web page.
+unsafe fn report(foreground: HWND, window: HWND, child: i32, acc: &IAccessible, id: &VARIANT, epoch: u64, chrome: bool) {
+    let (field, unique, is_editor) = inspect(window, acc, id, chrome);
     let key = msaa_key(window, child, unique, is_editor);
     publish(foreground, field, key, epoch);
 }
@@ -747,9 +896,10 @@ unsafe fn publish(foreground: HWND, field: Field, key: (isize, i64), epoch: u64)
     let was_safe = LAST_SAFE.with(|s| s.replace(field.safe));
     SAFE_FOREGROUND.store(current_fg.0 as isize, Ordering::SeqCst);
     SAFE_CONTROL.store(control, Ordering::SeqCst);
+    SAFE_RETYPE.store(field.retype, Ordering::SeqCst);
     SAFE_EPOCH.store(if field.safe { epoch } else { 0 }, Ordering::SeqCst);
     let flags = if is_new { FLAG_ENTERED } else { 0 } | if moved { FLAG_MOVED } else { 0 };
-    if flags != 0 || !field.safe || !was_safe {
+    if should_notify(flags, field.safe, was_safe) {
         send(flags);
     }
 }
@@ -954,11 +1104,88 @@ mod tests {
     }
 
     #[test]
+    fn only_changes_are_reported_to_the_window_thread() {
+        assert!(should_notify(0, false, true), "became unsafe");
+        assert!(should_notify(0, true, false), "became safe");
+        assert!(should_notify(FLAG_MOVED, true, true), "moved to another safe field");
+        assert!(should_notify(FLAG_ENTERED, false, false), "entered a password field");
+        assert!(!should_notify(0, false, false), "still the same unsafe field");
+        assert!(!should_notify(0, true, true), "still the same safe field");
+    }
+
+    #[test]
+    fn a_quick_check_only_follows_a_full_check_when_nothing_moved() {
+        let then = QuickKey { epoch: 7, foreground: 100, pages: vec![200] };
+        assert!(quick_applies(&then, 0, &then.clone()));
+        let focus_event = QuickKey { epoch: 8, ..then.clone() };
+        assert!(!quick_applies(&then, 0, &focus_event), "a focus event or poke means a full check");
+        let other_window = QuickKey { foreground: 101, ..then.clone() };
+        assert!(!quick_applies(&then, 0, &other_window), "another foreground window");
+        let new_page = QuickKey { pages: vec![200, 201], ..then.clone() };
+        assert!(!quick_applies(&then, 0, &new_page), "the browser's page windows changed");
+        assert!(quick_applies(&then, FULL_CHECK_EVERY - 2, &then));
+        assert!(!quick_applies(&then, FULL_CHECK_EVERY - 1, &then), "a full check at least every N polls");
+    }
+
+    #[test]
+    fn losing_safety_forgets_the_remembered_element() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let desktop = GetDesktopWindow();
+            let element = client_object(desktop).expect("the desktop has an accessible object");
+            QUICK.with(|q| {
+                *q.borrow_mut() = Some(Quick {
+                    at: QuickKey { epoch: 1, foreground: 1, pages: vec![] },
+                    polls: 0,
+                    container: None,
+                    window: desktop,
+                    child: 0,
+                    element,
+                    id: VARIANT::from(0i32),
+                    chrome: false,
+                })
+            });
+            not_safe();
+            assert!(QUICK.with(|q| q.borrow().is_none()), "fail closed: the next check is a full one");
+        }
+    }
+
+    #[test]
     fn plain_text_fields_are_safe() {
         for kind in [None, Some("text"), Some("email"), Some("search"), Some("url")] {
             let field = classify(&Facts { input_type: kind, ..text_box() });
-            assert_eq!(field, Field { password: false, number: false, safe: true }, "{kind:?}");
+            let retype = !matches!(kind, Some("search" | "url"));
+            assert_eq!(field, Field { password: false, number: false, safe: true, retype }, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_web_page_box_found_through_the_top_window_is_not_a_browser_bar() {
+        let inside = |roles: &[i32]| inside_document(roles.iter().map(|&r| Some(r)));
+        // a text area in a page, as Chromium reports it through its top window
+        assert!(inside(&[ROLE_GROUPING, ROLE_DOCUMENT, ROLE_WINDOW, ROLE_PANE]));
+        // the address and find bars: no document before the window
+        assert!(!inside(&[ROLE_GROUPING, ROLE_PANE, ROLE_WINDOW]));
+        assert!(!inside(&[ROLE_PANE, ROLE_WINDOW, ROLE_DOCUMENT]));
+        assert!(!inside(&[]));
+    }
+
+    #[test]
+    fn boxes_that_suggest_as_you_type_are_never_retyped_on_their_own() {
+        assert!(classify(&text_box()).retype);
+        for facts in [
+            Facts { state: Some(STATE_HASPOPUP), ..text_box() },
+            Facts { input_type: Some("search"), ..text_box() },
+            Facts { suggests: true, ..text_box() },
+        ] {
+            let field = classify(&facts);
+            assert!(field.safe && !field.retype);
+        }
+        // a field that isn't safe is never retyped either
+        assert!(!classify(&Facts { input_type: Some("password"), ..text_box() }).retype);
+        let combo = classify_uia(&UiaFacts { control_type: Some(UIA_ComboBoxControlTypeId), ..uia_edit() });
+        assert!(combo.safe && !combo.retype);
+        assert!(classify_uia(&uia_edit()).retype);
     }
 
     #[test]
@@ -1024,7 +1251,7 @@ mod tests {
 
     #[test]
     fn uia_classifies_text_password_number_combobox_and_fails_closed() {
-        assert_eq!(classify_uia(&uia_edit()), Field { password: false, number: false, safe: true });
+        assert_eq!(classify_uia(&uia_edit()), Field { password: false, number: false, safe: true, retype: true });
 
         // Password, number, disabled, read-only, unknown -> never safe
         let pwd = classify_uia(&UiaFacts { is_password: Some(true), ..uia_edit() });
@@ -1080,7 +1307,7 @@ mod tests {
                 let window = CreateWindowExW(WINDOW_EX_STYLE(0), class, None, WS_POPUP | WINDOW_STYLE(style as u32),
                     0, 0, 100, 30, None, None, instance, None).unwrap();
                 let acc = client_object(window).unwrap();
-                let (field, _, _) = inspect(window, &acc, &VARIANT::from(0i32));
+                let (field, _, _) = inspect(window, &acc, &VARIANT::from(0i32), false);
                 let _ = DestroyWindow(window);
                 field
             };
@@ -1132,7 +1359,7 @@ mod tests {
 
     #[test]
     fn a_field_counts_as_entered_once() {
-        let password = Field { password: true, number: false, safe: false };
+        let password = Field { password: true, number: false, safe: false, retype: false };
         assert!(entered(None, (1, 5), password));
         assert!(!entered(Some((1, 5)), (1, 5), password));
         assert!(entered(Some((1, 5)), (1, 6), password));
@@ -1163,5 +1390,61 @@ mod tests {
         assert!(CheckGuard::enter().is_none(), "nested check must be rejected");
         poke();
         assert!(!is_safe(), "re-entry must leave the field unconfirmed");
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+    use std::time::Instant;
+
+    /// Run with the browser or Electron app to measure in front:
+    /// cargo test poll_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn poll_cost() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let fg = GetForegroundWindow();
+            println!("foreground class {}", class_name(fg));
+            let n = 20;
+            let time = |label: &str, f: &mut dyn FnMut()| {
+                let t = Instant::now();
+                for _ in 0..n {
+                    f();
+                }
+                println!("{label:28} {:>7.2} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+            };
+            let pages = pages_of(fg);
+            println!("{} page window(s)", pages.len());
+            time("pages_of", &mut || drop(pages_of(fg)));
+            time("client_object(fg)", &mut || drop(client_object(fg)));
+            time("focused_in(fg)", &mut || drop(focused_in(fg)));
+            if let Some((e, id, _)) = focused_in(fg) {
+                time("  is_focused", &mut || { let _ = is_focused(&e, &id); });
+                time("  accessible2", &mut || drop(accessible2(&e)));
+                time("  inspect", &mut || { let _ = inspect(fg, &e, &id, true); });
+                println!("  fg focused: {}", is_focused(&e, &id));
+            }
+            for &p in &pages {
+                time("focused_in(page)", &mut || drop(focused_in(p)));
+                if let Some((e, id, _)) = focused_in(p) {
+                    time("  is_focused", &mut || { let _ = is_focused(&e, &id); });
+                    time("  inspect", &mut || { let _ = inspect(p, &e, &id, false); });
+                    println!("  page focused: {}", is_focused(&e, &id));
+                }
+            }
+            time("uia_focused(fg)", &mut || { let _ = uia_focused(fg, false); });
+            forget_quick();
+            time("full check", &mut || {
+                forget_quick();
+                let _ = check_focus_at_unguarded(EPOCH.load(Ordering::SeqCst));
+            });
+            let _ = check_focus_at_unguarded(EPOCH.load(Ordering::SeqCst));
+            println!("remembered: {}", QUICK.with(|q| q.borrow().is_some()));
+            time("poll (quick when it can)", &mut || {
+                let _ = check_focus_at_unguarded(EPOCH.load(Ordering::SeqCst));
+            });
+        }
     }
 }

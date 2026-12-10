@@ -9,11 +9,12 @@
 //! written. The rejection counts stay in memory, so text that was merely
 //! rejected a few times never reaches the disk.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use crate::detect::{self, Lang};
+use crate::files;
 use crate::mapping::{is_persian_char, normalize_fa};
 
 /// A word is learned on its 4th rejection ("more than 3 times").
@@ -55,10 +56,10 @@ fn parse_word(lang: Lang, input: &str) -> Result<(String, String), WordError> {
         return Err(WordError::WrongLanguage);
     }
     let (shown, key) = match lang {
-        Lang::En => (word.to_string(), word.to_lowercase()),
+        Lang::En => (word.to_string(), crate::mapping::word_key(lang, word)),
         Lang::Fa => {
             let shown = normalize_fa(word);
-            let key = shown.replace(ZWNJ, "");
+            let key = crate::mapping::word_key(lang, &shown);
             (shown, key)
         }
     };
@@ -83,10 +84,7 @@ fn parse_word(lang: Lang, input: &str) -> Result<(String, String), WordError> {
 /// symbols or mixed case is skipped, because it could be a password typed into
 /// a field Windows doesn't report as one.
 fn learnable(lang: Lang, typed: &str) -> Option<(String, String)> {
-    let word = match lang {
-        Lang::En => typed.trim_matches(|c| ".,!?:\"(".contains(c)),
-        Lang::Fa => typed.trim_matches(|c| ".،؛:!؟?«»()[]-_/\\\"'".contains(c)),
-    };
+    let word = crate::mapping::trim_word(typed);
     if word.chars().skip(1).any(char::is_uppercase) {
         return None;
     }
@@ -103,7 +101,12 @@ pub struct UserWords {
     en: BTreeMap<String, Entry>,
     fa: BTreeMap<String, Entry>,
     rejected: HashMap<(Lang, String), u8>,
+    /// Lines of the file TypeFlow doesn't understand (comments, hand edits):
+    /// written back as they were, so saving never deletes them.
+    other_lines: Vec<String>,
 }
+
+const HEADER: &str = "# TypeFlow custom words: language<TAB>word, then <TAB>learned for learned words";
 
 impl UserWords {
     fn map(&self, lang: Lang) -> &BTreeMap<String, Entry> {
@@ -125,16 +128,20 @@ impl UserWords {
         let mut words = UserWords::default();
         for line in text.trim_start_matches('\u{feff}').lines() {
             let line = line.trim_end_matches('\r');
-            if line.starts_with('#') {
+            if line == HEADER || line.trim().is_empty() {
                 continue;
             }
             let mut columns = line.split('\t');
             let lang = match columns.next().map(str::trim) {
-                Some("en") => Lang::En,
-                Some("fa") => Lang::Fa,
-                _ => continue,
+                Some("en") => Some(Lang::En),
+                Some("fa") => Some(Lang::Fa),
+                _ => None,
             };
-            let Some(Ok((word, key))) = columns.next().map(|w| parse_word(lang, w)) else { continue };
+            let parsed = lang.and_then(|lang| Some((lang, columns.next().map(|w| parse_word(lang, w))?.ok()?)));
+            let Some((lang, (word, key))) = parsed else {
+                words.other_lines.push(line.to_string());
+                continue;
+            };
             let learned = columns.next().is_some_and(|c| c.trim() == "learned");
             words.map_mut(lang).insert(key, Entry { lang, word, learned });
         }
@@ -142,13 +149,26 @@ impl UserWords {
     }
 
     fn to_text(&self) -> String {
-        let mut text = String::from("# TypeFlow custom words: language<TAB>word, then <TAB>learned for learned words\n");
+        let mut text = format!("{HEADER}\n");
+        for line in &self.other_lines {
+            text.push_str(line);
+            text.push('\n');
+        }
         for entry in self.en.values().chain(self.fa.values()) {
             let lang = if entry.lang == Lang::En { "en" } else { "fa" };
             let suffix = if entry.learned { "\tlearned" } else { "" };
             text.push_str(&format!("{lang}\t{}{suffix}\n", entry.word));
         }
         text
+    }
+
+    /// What was on disk, with this list's words on top (they're newer).
+    fn merge_under(&mut self, on_disk: UserWords) {
+        let mut merged = on_disk;
+        merged.rejected = std::mem::take(&mut self.rejected);
+        merged.en.append(&mut self.en);
+        merged.fa.append(&mut self.fa);
+        *self = merged;
     }
 
     fn add(&mut self, lang: Lang, input: &str) -> Result<String, WordError> {
@@ -200,9 +220,18 @@ impl UserWords {
 
 thread_local! {
     static WORDS: RefCell<UserWords> = RefCell::new(UserWords::default());
+    /// The file exists but couldn't be read: saving would overwrite it with
+    /// only what's in memory, so `save` reads it again first.
+    static UNREAD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `key` as cleaned by detect.rs.
+/// The custom words list would take `word`: spelling only flags words that
+/// "Add to dictionary" can then add.
+pub fn can_add(lang: Lang, word: &str) -> bool {
+    parse_word(lang, word).is_ok()
+}
+
 pub fn contains(lang: Lang, key: &str) -> bool {
     !key.is_empty() && WORDS.with(|w| w.borrow().map(lang).contains_key(key))
 }
@@ -247,30 +276,51 @@ fn path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("TypeFlow").join("words.txt"))
 }
 
-/// Tests never touch the real list in %APPDATA%.
+/// Tests never touch the real list in %APPDATA%; each test thread has its own.
 #[cfg(test)]
 fn path() -> Option<PathBuf> {
-    Some(std::env::temp_dir().join(format!("typeflow-test-{}", std::process::id())).join("words.txt"))
+    let thread = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    Some(std::env::temp_dir().join(format!("typeflow-test-{}-{thread}", std::process::id())).join("words.txt"))
 }
 
 pub fn load() {
-    let Some(bytes) = path().and_then(|p| std::fs::read(p).ok()) else { return };
-    let words = UserWords::parse(&String::from_utf8_lossy(&bytes));
-    WORDS.with(|w| *w.borrow_mut() = words);
+    let Some(file) = path() else { return };
+    match files::read_text(&file) {
+        Ok(text) => {
+            let words = text.map(|t| UserWords::parse(&t)).unwrap_or_default();
+            WORDS.with(|w| *w.borrow_mut() = words);
+            UNREAD.with(|u| u.set(false));
+        }
+        Err(e) => {
+            eprintln!("could not read {}: {e}", file.display());
+            UNREAD.with(|u| u.set(true));
+        }
+    }
 }
 
-/// Writes a new file and swaps it in, so a failed save can't lose the list.
+/// Writes the list, swapping the new file in whole. If the file couldn't be
+/// read at start-up, it is read again first and merged, so a list that was
+/// only locked for a moment is never replaced by an empty one; if it still
+/// can't be read, nothing is written.
 pub fn save() -> bool {
     let Some(file) = path() else { return false };
-    let text = WORDS.with(|w| w.borrow().to_text());
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if UNREAD.with(Cell::get) {
+        match files::read_text(&file) {
+            Ok(text) => {
+                let on_disk = text.map(|t| UserWords::parse(&t)).unwrap_or_default();
+                WORDS.with(|w| w.borrow_mut().merge_under(on_disk));
+                UNREAD.with(|u| u.set(false));
+            }
+            Err(e) => {
+                eprintln!("not saving {}: it couldn't be read ({e})", file.display());
+                return false;
+            }
+        }
     }
-    let temp = file.with_extension("tmp");
-    let saved = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, &file));
+    let text = WORDS.with(|w| w.borrow().to_text());
+    let saved = files::write_atomic(&file, &text);
     if let Err(e) = &saved {
         eprintln!("could not save {}: {e}", file.display());
-        let _ = std::fs::remove_file(&temp);
     }
     saved.is_ok()
 }
@@ -278,6 +328,7 @@ pub fn save() -> bool {
 #[cfg(test)]
 pub fn clear_for_test() {
     WORDS.with(|w| *w.borrow_mut() = UserWords::default());
+    UNREAD.with(|u| u.set(false));
 }
 
 /// How many words have a rejection count.
@@ -359,6 +410,21 @@ mod tests {
     }
 
     #[test]
+    fn a_learned_word_is_stored_under_the_key_the_layout_check_looks_up() {
+        for (lang, typed) in [
+            (Lang::En, ".foozle"),
+            (Lang::En, "(foozle)"),
+            (Lang::En, "foozle'"),
+            (Lang::En, "\"foozle!\""),
+            (Lang::Fa, "«کتابک»"),
+            (Lang::Fa, "کتابک؟"),
+        ] {
+            let (_, key) = learnable(lang, typed).unwrap_or_else(|| panic!("{typed} is learnable"));
+            assert_eq!(key, detect::lookup_key(lang, typed), "{typed}");
+        }
+    }
+
+    #[test]
     fn file_round_trip_keeps_language_and_origin() {
         let mut w = UserWords::default();
         w.add(Lang::En, "Marmonix").unwrap();
@@ -384,6 +450,34 @@ mod tests {
         let w = UserWords::parse("\u{feff}# note\nen\tgood\nxx\tbad\nen\tnot valid\nfa\thello\nen\n");
         assert_eq!(w.en.len(), 1);
         assert!(w.fa.is_empty());
+        // lines it can't use are written back, not dropped
+        let text = w.to_text();
+        for line in ["# note", "xx\tbad", "en\tnot valid", "fa\thello", "en"] {
+            assert!(text.lines().any(|l| l == line), "{line:?} kept");
+        }
+        assert_eq!(UserWords::parse(&text).to_text(), text, "saving twice changes nothing");
+    }
+
+    #[test]
+    fn an_unreadable_list_is_never_saved_over() {
+        clear_for_test();
+        let file = path().unwrap();
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&file);
+        std::fs::create_dir_all(&file).unwrap(); // a folder in its place can't be read
+        load();
+        add(Lang::En, "marmonix").unwrap();
+        assert!(!save(), "nothing is written while the file can't be read");
+        assert!(file.is_dir());
+
+        // readable again: what's on disk is kept and the new word added
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "en\tzorblat\n# mine\n").unwrap();
+        assert!(save());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("en\tzorblat") && text.contains("en\tmarmonix") && text.contains("# mine"));
+        let _ = std::fs::remove_file(&file);
+        clear_for_test();
     }
 
     #[test]

@@ -25,6 +25,7 @@ use crate::settings::{AcceptKey, FieldAction, SoundChoice, SoundKind, SoundSetti
 use crate::theme::Theme;
 use crate::tray;
 use crate::userwords;
+use crate::ui::{px, handle};
 
 // ------------------------------------------------------------------ contents ---
 struct Switch {
@@ -103,10 +104,6 @@ const TRACK_H: i32 = 20;
 /// arriving this soon afterwards must not open it again.
 const REOPEN_GUARD: Duration = Duration::from_millis(350);
 
-fn px(v: i32, dpi: i32) -> i32 {
-    v * dpi / 96
-}
-
 fn row_height(row: &Row) -> i32 {
     match row {
         Row::Section(_) => SECTION,
@@ -154,11 +151,7 @@ fn total_height(dpi: i32) -> i32 {
 
 /// The DPI to draw at so the whole window fits in `available` pixels.
 fn fit_dpi(dpi: i32, available: i32) -> i32 {
-    let mut fitted = dpi;
-    while fitted > 72 && total_height(fitted) > available {
-        fitted -= 1;
-    }
-    fitted
+    crate::ui::fit_dpi(dpi, |d| total_height(d) <= available)
 }
 
 fn is_interactive(index: usize) -> bool {
@@ -259,18 +252,9 @@ fn update(f: impl FnOnce(&mut Panel)) {
     PANEL.with(|c| c.set(p));
 }
 
-fn handle(raw: isize) -> HWND {
-    HWND(raw as *mut c_void)
-}
-
 // ---------------------------------------------------------------- public API ---
 
 /// True if `window` is the TypeFlow window.
-pub fn is_panel(window: HWND) -> bool {
-    let raw = get().hwnd;
-    raw != 0 && raw == window.0 as isize
-}
-
 fn is_open() -> bool {
     let raw = get().hwnd;
     raw != 0 && unsafe { IsWindowVisible(handle(raw)) }.as_bool()
@@ -280,7 +264,7 @@ fn is_open() -> bool {
 pub fn toggle(owner: HWND) {
     if is_open() {
         hide();
-    } else if get().closed_at.map_or(true, |at| at.elapsed() > REOPEN_GUARD) {
+    } else if get().closed_at.is_none_or(|at| at.elapsed() > REOPEN_GUARD) {
         show(owner);
     }
 }
@@ -540,6 +524,7 @@ impl Canvas<'_> {
     }
 
     /// Anti-aliased rounded rectangle; with `stroke`, only an outline that wide.
+    #[allow(clippy::too_many_arguments)] // a drawing primitive: position, size, radius, color, outline
     pub(crate) fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb, stroke: Option<f32>) {
         let (cx, cy, hw, hh) = (x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0);
         let (x0, x1) = ((x.floor() as i32 - 1).max(0), ((x + w).ceil() as i32 + 1).min(self.w));

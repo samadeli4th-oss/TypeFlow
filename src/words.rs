@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::detect::Lang;
 use crate::panel::{self, palette, text, Canvas, Palette};
 use crate::theme::Theme;
-use crate::tray;
 use crate::userwords::{self, Entry, WordError};
+use crate::ui::{px, handle, inside, client_size};
 
 // Sizes are at 96 DPI.
 const WIDTH: i32 = 380;
@@ -45,10 +45,6 @@ const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
 const EM_SETLIMITTEXT_MSG: u32 = 0x00C5;
 const MAX_INPUT: usize = 64;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-
-fn px(v: i32, dpi: i32) -> i32 {
-    v * dpi / 96
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
@@ -118,10 +114,6 @@ fn view<R>(f: impl FnOnce(&mut View) -> R) -> R {
     VIEW.with(|v| f(&mut v.borrow_mut()))
 }
 
-fn handle(raw: isize) -> HWND {
-    HWND(raw as *mut c_void)
-}
-
 fn with_fonts<R>(dpi: i32, f: impl FnOnce(&Fonts) -> R) -> R {
     FONTS.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -181,10 +173,6 @@ fn visible_rows(list: &RECT, dpi: i32) -> usize {
     ((list.bottom - list.top) / px(ROW, dpi).max(1)).max(1) as usize
 }
 
-fn inside(r: &RECT, x: i32, y: i32) -> bool {
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
-}
-
 /// The (English, Persian) halves of the language switch.
 fn language_halves(r: &RECT) -> (RECT, RECT) {
     let middle = (r.left + r.right) / 2;
@@ -211,20 +199,9 @@ fn hit_at(x: i32, y: i32, w: i32, h: i32) -> Option<Hit> {
     None
 }
 
-fn client_size(window: HWND) -> (i32, i32) {
-    let mut r = RECT::default();
-    let _ = unsafe { GetClientRect(window, &mut r) };
-    (r.right, r.bottom)
-}
-
 // ---------------------------------------------------------------- public API ---
 
 /// True if `window` is this window, so the keyboard hook leaves it alone.
-pub fn owns(window: HWND) -> bool {
-    let raw = view(|v| v.hwnd);
-    raw != 0 && raw == window.0 as isize
-}
-
 fn is_open() -> bool {
     let raw = view(|v| v.hwnd);
     raw != 0 && unsafe { IsWindowVisible(handle(raw)) }.as_bool()
@@ -316,10 +293,7 @@ fn ensure_window() -> Option<HWND> {
             None, None, instance, None,
         )
         .ok()?;
-        for (kind, size) in [(ICON_SMALL as usize, GetSystemMetrics(SM_CXSMICON)), (ICON_BIG as usize, GetSystemMetrics(SM_CXICON))] {
-            let icon = tray::icon_of_size(true, size);
-            SendMessageW(window, WM_SETICON, WPARAM(kind), LPARAM(icon.0 as isize));
-        }
+        crate::ui::set_window_icons(window);
         view(|v| v.hwnd = window.0 as isize);
         let edit = make_edit(window, view(|v| v.lang))?;
         view(|v| v.edit = edit.0 as isize);
@@ -653,6 +627,7 @@ unsafe extern "system" fn words_proc(window: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_KEYDOWN => on_key(window, VIRTUAL_KEY(wparam.0 as u16)),
         WM_DPICHANGED => {
+            crate::ui::set_window_icons(window);
             view(|v| v.dpi = (wparam.0 & 0xFFFF) as i32);
             let r = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);

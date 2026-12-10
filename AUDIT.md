@@ -255,3 +255,44 @@ Each takes under an hour and has little risk:
 The installer is to become a standard Inno Setup wizard that asks whether to install for the current user (no admin) or for all users (Program Files, admin).
 
 **Installer (2026-12-09):** the Rust installer is replaced by an Inno Setup wizard (`installer/TypeFlow.iss`). That closes M6, M7, M8, L15, L16 and L17: setup starts nothing by bare name and has no self-deleting cleanup. It starts TypeFlow as the signed-in user (`runasoriginaluser`), and Inno handles file replacement and uninstall. In CI the Inno compiler is downloaded and checked against a pinned SHA-256.
+
+## 7. Progress
+
+### Phase 2 (done)
+
+| Finding | What changed |
+|---|---|
+| H2, L11 | `files.rs`: `read_text` tells "no file" apart from "couldn't read" (retries a locked file, reads UTF-8 with or without BOM and UTF-16), and `write_atomic` writes a temp file, syncs it, then renames. `words.txt` lines TypeFlow doesn't understand are kept. If the list couldn't be read, saving reads it again and merges, or saves nothing. |
+| M5 | `settings.ini` is written the same way. If it couldn't be read, it is backed up to `settings.ini.bak` before the first save, and Start with Windows is left alone. |
+| M4 | Both hooks run on their own thread (`typeflow-hooks`); `State` is behind a mutex that neither thread holds while waiting on the other. Every 5 seconds the window thread compares the last input time with what the hooks last saw, and has them put back if Windows dropped them. |
+| L21 | The four `owns()` / `is_panel()` checks are replaced by one check that the window belongs to this process, which works from any thread. |
+| M9 | A `Sure` verdict only covers earlier words that also lean toward the other layout; otherwise the phrase is `Unsure` (a hint, never an auto-fix). |
+| M10 | The field check also records whether a control may be retyped on its own. Controls with a popup (MSAA has-popup state), `search` and `url` inputs, combo boxes and the browser's own bars get a hint or the list instead of an automatic fix. Only role, state and input type are read. |
+| L3 | A `SendInput` that Windows didn't fully take drops the typed text and skips the layout switch. Held modifiers are still not pressed again: a re-press can leave a key stuck down if it's released at that moment, which is worse than the current glitch. |
+| L7 | A failed build of the word lists clears the warming flag; after 3 failures TypeFlow stops trying for the session. |
+| L14 | A word the Windows spellchecker rejects in lowercase is asked about once more, capitalized. |
+| L22 | Custom sounds are read once (up to 2 MB, must be a WAV) and played from memory, so a missing or broken file really falls back to the built-in sound. |
+| L24 | Confirmed: no third-party provider is registered on the test PC, but one could be. The README now says the Windows spelling service hands words to the installed spellchecker. |
+| H3, M8, L15-L17 | Closed earlier (decision 3, and the Inno Setup installer). |
+
+### Phase 3 (done)
+
+| Finding | What changed |
+|---|---|
+| L6 | The spelling thread takes everything waiting in its queue at once and checks only the newest word (older answers were already ignored). |
+| L13 | Only the languages with auto-correct on get the full typo index. The other language keeps a light index (its sorted word list, no deletion table), used only to see whether a word was typed in the wrong layout; it finds one-edit words by trying each edit, with the same results (tested). Turning a language on upgrades its index. Not done: sharing one parsed table between `detect.rs` and `spell.rs`, since the two keep different data. The memory saved was not measured. |
+| L23 | The field watcher posts `WM_APP_FIELD` only when something changed (field entered or moved, safe turned on or off). Polling stays at 100 ms (decision 6). Each poll is also cheaper now: it rechecks the element the last full check found, if no focus event came, the windows are the same and the element and its web view still have focus. It still reads the field's type every time, and a full check runs at least every tenth poll. With an Electron app in front, CPU went from 0.78 to about 0.31 s per 10 s. |
+
+### Phase 4 (done)
+
+| Finding | What changed |
+|---|---|
+| L12 | One rule for the punctuation around a word (`mapping::is_word_edge` / `trim_word`) and one comparison key (`mapping::word_key`), used by the layout check, spelling, learning and the custom words list. A word learned from `.foo` is now found when `.foo` is typed again (tested). |
+| L10 | Spelling only flags words that "Add to dictionary" can add (no more silent refusals for words with several apostrophes or over 32 letters). |
+| L5 | The comma key is saved as `Comma`, so `Ctrl+Comma` survives a restart; `Ctrl+,` is still read. |
+| L9 | Enter and Ctrl+A/C/V/X/Y/Z (with or without Shift) are refused as accept keys. |
+| L8 | Keys the Accept keys window doesn't use go to `DefWindowProc`, so Alt+F4, Alt+Space and F10 work there. |
+| L20 | New `ui.rs` holds the helpers the windows had copied (`px`, `handle`, `inside`, `client_size`, plus `fit_dpi`, `dpi_at`, `set_window_icons`). Clippy is clean (`cargo clippy --all-targets`). `Verdict.replacement/target` are kept: the detection tests check them. A larger shared drawing module was not attempted, since each window's fonts and layout differ. |
+| L4 | The hint bubble's fonts follow the DPI of the monitor the caret is on. The Custom words and Sounds windows size their icons for their own DPI, set them again on a DPI change, and destroy the icons they replace. The tray icon stays at the system DPI, which is what the taskbar uses. |
+| L18 | The Sounds window shrinks its scale until it fits the work area (shared `fit_dpi`, as the panel does), and ignores the DPI change its own positioning causes. |
+| L19 | Done in Phase 1. |
