@@ -49,7 +49,7 @@ pub static AUTOCORRECT_EN: AtomicBool = AtomicBool::new(false);
 pub static AUTOCORRECT_FA: AtomicBool = AtomicBool::new(false);
 /// Apply a typo fix without asking when its confidence is over 95%.
 pub static AUTOCORRECT_AUTO: AtomicBool = AtomicBool::new(false);
-/// Learn a word once its hint or auto-fix was rejected 4 times.
+/// Learn a word when its auto-fix is undone, or its suggestion went unused 3 times.
 pub static LEARN_WORDS: AtomicBool = AtomicBool::new(false);
 /// Password and number fields (a `FieldAction`).
 static FIELD_ACTION: AtomicU8 = AtomicU8::new(FieldAction::English as u8);

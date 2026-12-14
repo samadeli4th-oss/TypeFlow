@@ -219,6 +219,13 @@ fn known_zipf(lexicon: &Lexicon, lang: Lang, key: &str) -> f64 {
     }
 }
 
+/// Already so common that adding it to the user's words would change nothing.
+pub fn is_common(lang: Lang, word: &str) -> bool {
+    let (en, fa) = lexicons();
+    let lexicon = if lang == Lang::En { en } else { fa };
+    lexicon.zipf(&lookup_key(lang, word)) >= USER_WORD_ZIPF
+}
+
 // ----------------------------------------------------------------- decision ---
 
 /// * `en_str`  - the keys as they read in the English layout

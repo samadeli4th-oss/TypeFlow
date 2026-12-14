@@ -59,13 +59,15 @@ const MODIFIER_TAP_MAX: Duration = Duration::from_millis(400);
 /// Check an unfinished word after this pause (search boxes have no Space).
 const IDLE_MS: u32 = 1100;
 const BUBBLE_MS: u32 = 5000;
-/// How long after an auto-fix Pause, Right Ctrl or Ctrl+Z still counts as undoing it.
+/// How long after an auto-fix Ctrl+Z, Backspace, Pause or Right Ctrl still undoes it.
 const UNDO_WINDOW: Duration = Duration::from_secs(20);
 /// "Auto-correct when sure" applies the top typo suggestion only above this
 /// confidence (the percentage shown in the suggestion list).
 const AUTO_CORRECT_CONFIDENCE: f32 = 0.95;
 
+const VK_BACK_CODE: u32 = 0x08;
 const VK_TAB_CODE: u32 = 0x09;
+const VK_Z_CODE: u32 = 0x5A;
 const VK_RCTRL_CODE: u32 = 0xA3;
 
 // ---------------------------------------------------------- private messages ---
@@ -80,7 +82,8 @@ pub(crate) const WM_APP_SPELL_HOVER: u32 = WM_APP + 8; // the mouse is on a row 
 const WM_APP_SPELL_ACCEPT: u32 = WM_APP + 9; // Tab, or Space after arrows (wparam 1)
 const WM_APP_SPELL_MOVE: u32 = WM_APP + 10; // Up (wparam 1) / Down (wparam 0)
 const WM_APP_FIELD: u32 = WM_APP + 11; // focus moved (wparam = fields::FLAG_*)
-const WM_APP_UNDO: u32 = WM_APP + 12; // Ctrl+Z right after an auto-fix
+const WM_APP_UNDO: u32 = WM_APP + 12; // Ctrl+Z or Backspace right after an auto-fix
+const WM_APP_IGNORED: u32 = WM_APP + 13; // Enter: the text went out with its suggestion unused
 const TIMER_IDLE: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_SPELL: usize = 3;
@@ -138,8 +141,9 @@ struct Bubble {
     candidate: Option<Candidate>,
 }
 
-/// A single word that a hint or auto-fix wanted to convert: `run[start..end]`,
-/// as typed. Rejecting it enough times makes it a valid word.
+/// A single word that a hint, a suggestion list or an auto-fix wanted to
+/// change: `run[start..end]`, as typed. Ignoring the suggestion enough times,
+/// or undoing the auto-fix once, makes it a valid word.
 #[derive(Clone)]
 struct Candidate {
     start: usize,
@@ -157,7 +161,8 @@ struct AutoFix {
     at: Instant,
     /// The layout the text was typed in.
     typed: Lang,
-    candidate: Option<Candidate>,
+    /// The words it changed, as typed: undoing it makes them valid.
+    candidates: Vec<Candidate>,
     /// Set for a typo fix rather than a layout conversion.
     spelling: Option<SpellUndo>,
 }
@@ -226,8 +231,9 @@ struct State {
     /// run records as a space, so text up to here can't be safely retyped.
     spell_barrier: usize,
     auto_fix: Option<AutoFix>,
-    /// An auto-fix undone with Ctrl+Z, for the window procedure to finish.
-    undone: Option<AutoFix>,
+    /// Words whose suggestion went unused, for the window procedure to count.
+    /// Only filled behind the secure-field gate.
+    ignored: Vec<Candidate>,
 }
 
 /// What the window procedure must do once the state borrow is released.
@@ -411,7 +417,7 @@ fn send_unicode(text: &str, backspaces: usize) -> bool {
         inputs.push(key(VIRTUAL_KEY(0xE8), 0, KEYBD_EVENT_FLAGS(0)));
         inputs.push(key(VIRTUAL_KEY(0xE8), 0, KEYEVENTF_KEYUP));
     }
-    for vk in held_mods {
+    for &vk in &held_mods {
         inputs.push(key(vk, 0, KEYEVENTF_KEYUP));
     }
     for _ in 0..backspaces {
@@ -422,8 +428,20 @@ fn send_unicode(text: &str, backspaces: usize) -> bool {
         inputs.push(key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
         inputs.push(key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
     }
+    // Ctrl is still held after Ctrl+Z: without this, pressing Z again would type a "z"
+    for vk in ctrl_to_hold_again(&held_mods) {
+        inputs.push(key(vk, 0, KEYBD_EVENT_FLAGS(0)));
+    }
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     sent as usize == inputs.len()
+}
+
+/// Not with Alt: AltGr shows up as Ctrl+Alt, and is released as a whole.
+fn ctrl_to_hold_again(held: &[VIRTUAL_KEY]) -> Vec<VIRTUAL_KEY> {
+    if held.iter().any(|&vk| vk == VK_LMENU || vk == VK_RMENU) {
+        return Vec::new();
+    }
+    held.iter().copied().filter(|&vk| vk == VK_LCONTROL || vk == VK_RCONTROL).collect()
 }
 
 /// Retyping was blocked: what's in the field is no longer known, and the
@@ -581,7 +599,7 @@ impl State {
     /// from before it is dropped because focus may have moved.
     fn drop_key(&mut self) {
         self.skip_word = true;
-        self.undone = None;
+        self.ignored.clear();
         if !self.run.is_empty() || self.bubble.is_some() || self.spell.is_some() || self.auto_fix.is_some() {
             self.forget_text();
         }
@@ -661,6 +679,10 @@ impl State {
             return false;
         }
         self.tap_mod = None;
+        // one press undoes once: the app never sees the repeats of holding it
+        if (vk == VK_BACK_CODE || vk == VK_Z_CODE) && self.swallowed_vks.contains(&vk) {
+            return true;
+        }
         if self.bubble.is_some() && tray::get(&tray::ENABLED) && self.matches_accept_key(vk, mods) {
             self.mark_swallowed(vk);
             post(self.window, WM_APP_HOTKEY, 0, 0);
@@ -693,18 +715,20 @@ impl State {
         if is_modifier_vk(vk) {
             return false;
         }
+        // right after an auto-fix these put back what was typed. The app's own
+        // undo may only take back part of the retyped text, so it isn't used.
+        let ctrl_z = vk == VK_Z_CODE && mods.ctrl && !mods.shift && !mods.alt && !mods.win;
+        if (ctrl_z || (vk == VK_BACK_CODE && !shortcut)) && self.auto_fix.as_ref().is_some_and(|f| self.is_fresh(f)) {
+            self.mark_swallowed(vk);
+            post(self.window, WM_APP_UNDO, 0, 0);
+            return true;
+        }
         // typing on after using the arrows: Space is an ordinary space again
         if let Some(c) = &mut self.spell {
             c.navigated = false;
         }
         if shortcut {
-            if vk == 0x5A && mods.ctrl && !mods.shift && !mods.alt {
-                // no file access in the hook: the window procedure finishes this
-                if let Some(fix) = self.fresh_auto_fix() {
-                    self.undone = Some(fix);
-                    post(self.window, WM_APP_UNDO, 0, 0);
-                }
-            } else {
+            if !ctrl_z {
                 fields::poke(); // any other shortcut can move focus
             }
             self.reset(); // shortcuts (Ctrl+V, Alt+Tab...) make our copy of the text unreliable
@@ -741,7 +765,7 @@ impl State {
         }
 
         match vk {
-            0x08 /* Backspace */ => {
+            VK_BACK_CODE => {
                 self.run.pop();
                 self.spell_barrier = self.spell_barrier.min(self.run.len());
                 self.seq += 1;
@@ -766,6 +790,13 @@ impl State {
             _ => {}
         }
         let Some(lang) = lang.filter(|_| is_typing_vk(vk)) else {
+            if vk == VK_RETURN.0 as u32 {
+                // a message sent before the popup timed out: its text is about to be cleared
+                if let Some(c) = self.rejected_hint(true).or_else(|| self.rejected_spell(true)) {
+                    self.ignored.push(c);
+                    post(self.window, WM_APP_IGNORED, 0, 0);
+                }
+            }
             if vk == VK_TAB_CODE || vk == VK_RETURN.0 as u32 {
                 fields::poke(); // these often move focus to the next field
             }
@@ -921,17 +952,22 @@ impl State {
             verdict.confidence
         );
 
-        // only a verdict on one word says anything about that word
-        let (word_start, word_end) = spans[spans.len() - 1];
-        let mut candidate = (verdict.first + 1 == spans.len()).then(|| Candidate {
-            start: word_start,
-            end: word_end,
-            generation: self.generation,
-            lang: typed,
-            word: self.text_of(word_start, word_end),
-        });
+        let mut candidates: Vec<Candidate> = spans[verdict.first..]
+            .iter()
+            .map(|&(start, end)| Candidate {
+                start,
+                end,
+                generation: self.generation,
+                lang: typed,
+                word: self.text_of(start, end),
+            })
+            .collect();
 
         if tray::get(&tray::AUTO_FIX) && verdict.confidence == Confidence::Sure && fields::allows_auto_retype() {
+            if candidates.len() > 1 {
+                // undoing a phrase teaches only the words that aren't everyday ones already
+                candidates.retain(|c| !detect::is_common(c.lang, &c.word));
+            }
             let action = self.convert_from(start, target, true);
             self.auto_fix = Some(AutoFix {
                 start,
@@ -939,12 +975,14 @@ impl State {
                 generation: self.generation,
                 at: Instant::now(),
                 typed,
-                candidate,
+                candidates,
                 spelling: None,
             });
             return action;
         }
 
+        // only a hint for one word says anything about that word
+        let mut candidate = if candidates.len() == 1 { candidates.pop() } else { None };
         // an earlier word in the same direction is still waiting: extend the hint
         if let Some(b) = &self.bubble {
             if b.target == target && b.start < start {
@@ -995,34 +1033,41 @@ impl State {
         })
     }
 
-    /// The hotkey or a click on the hint. Also returns a word the user just
-    /// rejected by undoing its auto-fix.
-    fn on_hotkey(&mut self) -> (Action, Option<Candidate>) {
+    /// The hotkey or a click on the hint. Also returns the words the user just
+    /// kept by undoing their auto-fix.
+    fn on_hotkey(&mut self) -> (Action, Vec<Candidate>) {
         if let Some(b) = &self.bubble {
             let (start, target) = (b.start, b.target);
             if let Some(c) = &b.candidate {
                 userwords::accepted(c.lang, &c.word);
             }
-            return (self.convert_from(start, target, false), None);
+            return (self.convert_from(start, target, false), Vec::new());
         }
-        if let Some(fix) = self.fresh_auto_fix() {
-            if let Some(undo) = &fix.spelling {
-                let action = self.replace_word(fix.start, undo.end, fix.typed, &undo.word, false);
-                return (action.unwrap_or(Action::None), fix.candidate);
-            }
-            self.last_fix = None;
-            let action = self.convert_from(fix.start, fix.typed, false);
-            for k in &mut self.run[fix.start..] {
-                k.kept = true;
-            }
-            return (action, fix.candidate);
+        if let Some(undone) = self.undo_auto_fix() {
+            return undone;
         }
         let (start, end) = last_word_span(&self.run, true);
         if start == end {
-            return (Action::None, None);
+            return (Action::None, Vec::new());
         }
         let target = self.run[start].lang.other();
-        (self.convert_from(with_leading_punct(&self.run, start), target, false), None)
+        (self.convert_from(with_leading_punct(&self.run, start), target, false), Vec::new())
+    }
+
+    /// Puts back what was typed before the last auto-fix, and returns the
+    /// words it had changed. `None` if there is no auto-fix left to undo.
+    fn undo_auto_fix(&mut self) -> Option<(Action, Vec<Candidate>)> {
+        let fix = self.fresh_auto_fix()?;
+        if let Some(undo) = &fix.spelling {
+            let action = self.replace_word(fix.start, undo.end, fix.typed, &undo.word, false);
+            return Some((action.unwrap_or(Action::None), fix.candidates));
+        }
+        self.last_fix = None;
+        let action = self.convert_from(fix.start, fix.typed, false);
+        for k in &mut self.run[fix.start..] {
+            k.kept = true;
+        }
+        Some((action, fix.candidates))
     }
 
     /// The last auto-fix, if nothing has been typed since and it's recent.
@@ -1047,17 +1092,30 @@ impl State {
     /// changed doesn't count: that means the hint was right.
     fn rejected_hint(&mut self, typed_on: bool) -> Option<Candidate> {
         let c = self.bubble.as_ref()?.candidate.clone()?;
-        let intact = c.generation == self.generation
-            && c.end <= self.run.len()
-            && self.text_of(c.start, c.end) == c.word
-            && self.run.get(c.end).is_none_or(Key::is_sep);
-        if !intact || (typed_on && self.run[c.end..].iter().all(Key::is_sep)) {
+        if !self.was_left_as_typed(&c, typed_on) {
             return None;
         }
         for k in &mut self.run[c.start..c.end] {
             k.kept = true;
         }
         Some(c)
+    }
+
+    /// The same for the word of a suggestion list that is going away unused.
+    fn rejected_spell(&self, typed_on: bool) -> Option<Candidate> {
+        let t = &self.spell.as_ref()?.target;
+        let c = Candidate { start: t.start, end: t.end, generation: t.generation, lang: t.lang, word: t.word.clone() };
+        self.was_left_as_typed(&c, typed_on).then_some(c)
+    }
+
+    /// The word is still there unchanged and, with `typed_on`, another word
+    /// was started after it.
+    fn was_left_as_typed(&self, c: &Candidate, typed_on: bool) -> bool {
+        c.generation == self.generation
+            && c.end <= self.run.len()
+            && self.text_of(c.start, c.end) == c.word
+            && self.run.get(c.end).is_none_or(Key::is_sep)
+            && !(typed_on && self.run[c.end..].iter().all(Key::is_sep))
     }
 
     // --------------------------------------------------------------- spelling ---
@@ -1193,6 +1251,10 @@ impl State {
         if items.is_empty() || self.bubble.is_some() || !fields::is_safe() || !self.is_current(&target) {
             return Action::None;
         }
+        // the list for an earlier word makes way, unused, for this one
+        if let Some(c) = self.rejected_spell(true) {
+            self.ignored.push(c);
+        }
         if auto
             && items[0].confidence > AUTO_CORRECT_CONFIDENCE
             && self.nothing_typed_after(&target)
@@ -1204,7 +1266,7 @@ impl State {
             else {
                 return Action::None;
             };
-            // Pause, a Right Ctrl tap or Ctrl+Z right after it undoes it, like an auto-fix
+            // can be undone right after it, like a layout auto-fix
             let end = start + fixed.chars().count();
             self.auto_fix = Some(AutoFix {
                 start,
@@ -1212,7 +1274,7 @@ impl State {
                 generation: self.generation,
                 at: Instant::now(),
                 typed: lang,
-                candidate: Some(Candidate { start, end, generation: self.generation, lang, word: typed.clone() }),
+                candidates: vec![Candidate { start, end, generation: self.generation, lang, word: typed.clone() }],
                 spelling: Some(SpellUndo { end, word: typed }),
             });
             return Action::Replace { backspaces, text, auto: true };
@@ -1261,6 +1323,7 @@ impl State {
         if choice.selected == choice.items.len() {
             return Action::AddWord { lang: t.lang, word: t.word.clone() };
         }
+        userwords::accepted(t.lang, &t.word);
         let replacement = &choice.items[choice.selected].word;
         self.replace_word(t.start, t.end, t.lang, replacement, add_space).unwrap_or(Action::HideSpell)
     }
@@ -1297,18 +1360,47 @@ fn spell_enabled(lang: Lang) -> bool {
     })
 }
 
-/// Counts a rejected hint or auto-fix, if learning is on.
+/// Counts a word whose hint or suggestion list went unused, if learning is on.
 fn learn_rejection(candidate: Option<Candidate>) {
     learn_rejection_if(tray::get(&tray::LEARN_WORDS), candidate);
 }
 
 fn learn_rejection_if(learning: bool, candidate: Option<Candidate>) {
-    let Some(c) = candidate else { return };
-    if learning && fields::is_safe() && userwords::reject(c.lang, &c.word) {
-        userwords::save();
-        words::refresh();
-        panel::refresh();
+    if learning && fields::is_safe() && candidate.is_some_and(|c| userwords::reject(c.lang, &c.word)) {
+        save_learned();
     }
+}
+
+/// Counts the words in `State::ignored`. They got there behind the secure-field
+/// gate, and are dropped if the field turns out not to be safe. The gate isn't
+/// asked again here because Enter has just withdrawn the confirmation.
+fn learn_ignored(learning: bool) {
+    let ignored = with_state(|s| std::mem::take(&mut s.ignored)).unwrap_or_default();
+    if count_ignored(learning, &ignored) {
+        save_learned();
+    }
+}
+
+/// True if one of them has now been ignored often enough to be learned.
+fn count_ignored(learning: bool, ignored: &[Candidate]) -> bool {
+    learning && ignored.iter().filter(|c| userwords::reject(c.lang, &c.word)).count() > 0
+}
+
+/// Undoing an auto-fix says its words are right: they are learned at once.
+fn learn_undone(undone: &[Candidate]) {
+    if learn_undone_if(tray::get(&tray::LEARN_WORDS), undone) {
+        save_learned();
+    }
+}
+
+fn learn_undone_if(learning: bool, undone: &[Candidate]) -> bool {
+    learning && fields::is_safe() && undone.iter().filter(|c| userwords::learn(c.lang, &c.word)).count() > 0
+}
+
+fn save_learned() {
+    userwords::save();
+    words::refresh();
+    panel::refresh();
 }
 
 /// The installed keyboard layout for `lang`.
@@ -1842,7 +1934,7 @@ fn confirmed_target(typed_in: Option<(HWND, isize)>, hwnd: HWND, control: isize)
 /// The field is no longer confirmed safe: keep nothing from it.
 fn wipe_text(window: HWND) {
     with_state(|s| {
-        s.undone = None;
+        s.ignored.clear();
         if !s.run.is_empty() || s.auto_fix.is_some() {
             s.forget_text();
         }
@@ -2106,10 +2198,15 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             hide_bubble(window);
             learn_rejection(rejected);
         }
-        WM_TIMER if wparam.0 == TIMER_SPELL => hide_spell(window),
+        WM_TIMER if wparam.0 == TIMER_SPELL => {
+            let rejected = with_state(|s| s.rejected_spell(true)).flatten();
+            hide_spell(window);
+            learn_rejection(rejected);
+        }
         WM_APP_SPELL => {
             let action = with_state(|s| s.on_spell_reply()).unwrap_or(Action::None);
             perform(window, action);
+            learn_ignored(tray::get(&tray::LEARN_WORDS));
         }
         WM_APP_FIELD => {
             if wparam.0 & fields::FLAG_MOVED != 0 {
@@ -2144,31 +2241,25 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             perform(window, action);
         }
         WM_APP_HOTKEY | WM_LBUTTONDOWN => {
-            let (action, rejected) = with_state(|s| s.on_hotkey()).unwrap_or((Action::None, None));
-            perform(window, action);
-            learn_rejection(rejected);
-        }
-        WM_APP_UNDO => {
-            let undone = with_state(|s| {
-                let fix = s.undone.take()?;
-                let switch = if fix.spelling.is_some() { None } else { s.layout_switch(fix.typed) };
-                Some((fix.candidate, switch))
-            })
-            .flatten();
-            if let Some((candidate, switch)) = undone {
-                if let Some((hkl, target_window)) = switch {
-                    let _ = PostMessageW(target_window, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl.0 as isize));
-                }
-                learn_rejection(candidate);
+            if let Some((action, undone)) = with_state(|s| s.on_hotkey()) {
+                perform(window, action);
+                learn_undone(&undone);
             }
         }
+        WM_APP_UNDO => {
+            if let Some((action, undone)) = with_state(|s| s.undo_auto_fix()).flatten() {
+                perform(window, action);
+                learn_undone(&undone);
+            }
+        }
+        WM_APP_IGNORED => learn_ignored(tray::get(&tray::LEARN_WORDS)),
         WM_APP_RESET => {
             with_state(|s| s.last_fix = None);
             hide_bubble(window);
             hide_spell(window);
         }
         WM_APP_ESCAPE => {
-            let rejected = with_state(|s| s.rejected_hint(false)).flatten();
+            let rejected = with_state(|s| s.rejected_hint(false).or_else(|| s.rejected_spell(false))).flatten();
             hide_bubble(window);
             hide_spell(window);
             learn_rejection(rejected);
@@ -2263,7 +2354,7 @@ pub fn run() -> Result<()> {
                 spell_next: 0,
                 spell_barrier: 0,
                 auto_fix: None,
-                undone: None,
+                ignored: Vec::new(),
         });
 
         let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -2323,7 +2414,7 @@ mod tests {
             spell_next: 0,
             spell_barrier: 0,
             auto_fix: None,
-            undone: None,
+            ignored: Vec::new(),
         }
     }
 
@@ -2404,7 +2495,7 @@ mod tests {
         let mut st = settled();
         press(&mut st, KEY_A);
         assert_eq!(st.run.len(), 1);
-        st.auto_fix = Some(AutoFix { start: 0, seq: st.seq, generation: st.generation, at: Instant::now(), typed: Lang::En, candidate: None, spelling: None });
+        st.auto_fix = Some(AutoFix { start: 0, seq: st.seq, generation: st.generation, at: Instant::now(), typed: Lang::En, candidates: Vec::new(), spelling: None });
         fields::set_safe_for_test(Some(false));
         press(&mut st, KEY_A);
         fields::set_safe_for_test(None);
@@ -2736,7 +2827,7 @@ mod tests {
         // Ctrl+Z right after it can reject the fix, without switching layout
         let fix = st.fresh_auto_fix().expect("undoable");
         assert!(fix.spelling.is_some());
-        assert_eq!(fix.candidate.map(|c| c.word).as_deref(), Some("recieve"));
+        assert_eq!(words_of(&fix.candidates), ["recieve"]);
     }
 
     #[test]
@@ -2762,8 +2853,9 @@ mod tests {
         fields::set_safe_for_test(None);
         assert_eq!(st.text_of(0, st.run.len()), "I receive, ");
         match st.on_hotkey() {
-            (Action::Replace { backspaces, text, auto }, Some(c)) => {
-                assert_eq!((backspaces, text.as_str(), auto, c.word.as_str()), (9, "recieve, ", false, "recieve"))
+            (Action::Replace { backspaces, text, auto }, undone) => {
+                assert_eq!((backspaces, text.as_str(), auto), (9, "recieve, ", false));
+                assert_eq!(words_of(&undone), ["recieve"]);
             }
             _ => panic!("expected the typed word back"),
         }
@@ -3031,19 +3123,19 @@ mod tests {
         type_en(st, "sghl ");
         let candidate = Candidate { start: 0, end: 4, generation: st.generation, lang: Lang::En, word: "sghl".into() };
         let _ = st.convert_from(0, Lang::Fa, true);
-        st.auto_fix = Some(AutoFix { start: 0, seq: st.seq, generation: st.generation, at: Instant::now(), typed: Lang::En, candidate: Some(candidate), spelling: None });
+        st.auto_fix = Some(AutoFix { start: 0, seq: st.seq, generation: st.generation, at: Instant::now(), typed: Lang::En, candidates: vec![candidate], spelling: None });
     }
 
     #[test]
     fn the_hotkey_undoes_an_auto_fix_and_rejects_the_word() {
         let mut st = state();
         auto_fixed(&mut st);
-        let (action, rejected) = st.on_hotkey();
+        let (action, undone) = st.on_hotkey();
         match action {
             Action::Convert { backspaces, text, .. } => assert_eq!((backspaces, text.as_str()), (5, "sghl ")),
             _ => panic!("expected the original text back"),
         }
-        assert_eq!(rejected.unwrap().word, "sghl");
+        assert_eq!(words_of(&undone), ["sghl"]);
         assert!(st.run.iter().all(|k| k.kept && k.lang == Lang::En));
     }
 
@@ -3052,8 +3144,8 @@ mod tests {
         let mut st = state();
         auto_fixed(&mut st);
         st.seq += 1;
-        let (_, rejected) = st.on_hotkey();
-        assert!(rejected.is_none());
+        let (_, undone) = st.on_hotkey();
+        assert!(undone.is_empty());
     }
 
     #[test]
@@ -3064,6 +3156,178 @@ mod tests {
             fix.at = Instant::now() - UNDO_WINDOW - Duration::from_secs(1);
         }
         assert!(st.fresh_auto_fix().is_none());
+    }
+
+    fn words_of(candidates: &[Candidate]) -> Vec<&str> {
+        candidates.iter().map(|c| c.word.as_str()).collect()
+    }
+
+    const BACKSPACE: (u32, u32) = (VK_BACK_CODE, 0x0E);
+    const CTRL: Modifiers = Modifiers { ctrl: true, alt: false, shift: false, win: false };
+    const NO_MODS: Modifiers = Modifiers { ctrl: false, alt: false, shift: false, win: false };
+
+    #[test]
+    fn ctrl_z_and_backspace_undo_an_auto_fix_instead_of_reaching_the_app() {
+        fields::set_safe_for_test(Some(true));
+        for (vk, scan, mods) in [(VK_Z_CODE, 0x2C, CTRL), (BACKSPACE.0, BACKSPACE.1, NO_MODS)] {
+            let mut st = settled();
+            auto_fixed(&mut st);
+            assert!(st.on_key_with_mods(vk, scan, mods), "swallowed");
+            assert_eq!(st.text_of(0, st.run.len()), "سلام ", "the window procedure retypes it");
+            let (action, undone) = st.undo_auto_fix().expect("undoable");
+            assert!(matches!(action, Action::Convert { backspaces: 5, ref text, auto: false, .. } if text == "sghl "));
+            assert_eq!(words_of(&undone), ["sghl"]);
+            assert_eq!(st.text_of(0, st.run.len()), "sghl ");
+            // holding the key does nothing more, pressing it again is an ordinary key
+            assert!(st.on_key_with_mods(vk, scan, mods));
+            assert_eq!(st.run.len(), 5);
+            assert!(st.on_key_up(vk));
+            assert!(!st.on_key_with_mods(vk, scan, mods));
+            assert!(st.undo_auto_fix().is_none());
+        }
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn backspace_undoes_a_typo_fix() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        let target = typo_target(&mut st, "recieve ");
+        st.spell_result(target, one("receive", 0.99), true);
+        assert!(st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS));
+        let (action, undone) = st.undo_auto_fix().expect("undoable");
+        fields::set_safe_for_test(None);
+        assert!(matches!(action, Action::Replace { backspaces: 8, ref text, auto: false } if text == "recieve "));
+        assert_eq!(words_of(&undone), ["recieve"]);
+    }
+
+    #[test]
+    fn backspace_and_ctrl_z_are_ordinary_keys_without_a_fresh_auto_fix() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        type_en(&mut st, "sghl ");
+        assert!(!st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS));
+        assert_eq!(st.run.len(), 4);
+        let mut st = settled();
+        auto_fixed(&mut st);
+        st.seq += 1; // typing went on
+        assert!(!st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS));
+        assert!(!st.on_key_with_mods(VK_Z_CODE, 0x2C, CTRL));
+        // Ctrl+Backspace and Ctrl+Shift+Z are other commands
+        for (vk, mods) in [(VK_BACK_CODE, CTRL), (VK_Z_CODE, Modifiers { shift: true, ..CTRL })] {
+            let mut st = settled();
+            auto_fixed(&mut st);
+            assert!(!st.on_key_with_mods(vk, 0, mods));
+        }
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn a_secure_field_gets_its_backspace_and_ctrl_z() {
+        fields::set_safe_for_test(Some(false));
+        for (vk, mods) in [(VK_BACK_CODE, NO_MODS), (VK_Z_CODE, CTRL)] {
+            let mut st = settled();
+            auto_fixed(&mut st);
+            st.ignored.push(Candidate { start: 0, end: 4, generation: 0, lang: Lang::En, word: "sghl".into() });
+            assert!(!st.on_key_with_mods(vk, 0, mods), "passed on");
+            assert!(st.run.is_empty() && st.auto_fix.is_none() && st.ignored.is_empty() && st.swallowed_vks.is_empty());
+        }
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn undoing_learns_the_word_at_once_but_never_from_a_secure_field() {
+        userwords::clear_for_test();
+        let undone = [Candidate { start: 0, end: 4, generation: 0, lang: Lang::En, word: "sghl".into() }];
+        fields::set_safe_for_test(Some(false));
+        assert!(!learn_undone_if(true, &undone));
+        fields::set_safe_for_test(Some(true));
+        assert!(!learn_undone_if(false, &undone), "learning is off");
+        assert!(!userwords::contains(Lang::En, "sghl"));
+        assert!(learn_undone_if(true, &undone));
+        fields::set_safe_for_test(None);
+        assert!(userwords::contains(Lang::En, "sghl"));
+        userwords::clear_for_test();
+    }
+
+    #[test]
+    fn an_unused_suggestion_list_counts_only_after_typing_on() {
+        let mut st = state();
+        type_en(&mut st, "recieve ");
+        let end = st.run.len();
+        two_choices(&mut st, end);
+        assert_eq!(st.rejected_spell(false).unwrap().word, "recieve", "Esc");
+        assert!(st.rejected_spell(true).is_none(), "may never have been seen");
+        type_en(&mut st, "it");
+        assert_eq!(st.rejected_spell(true).unwrap().word, "recieve");
+        st.run.truncate(3); // went back to fix it by hand
+        assert!(st.rejected_spell(false).is_none());
+    }
+
+    #[test]
+    fn a_list_replaced_by_the_next_one_counts_as_unused() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = state();
+        type_en(&mut st, "recieve ");
+        let end = st.run.len();
+        two_choices(&mut st, end);
+        let target = typo_target(&mut st, "helllo ");
+        st.spell_result(target, one("hello", 0.6), true);
+        fields::set_safe_for_test(None);
+        assert_eq!(words_of(&st.ignored), ["recieve"]);
+        assert_eq!(st.spell.unwrap().target.word, "helllo");
+    }
+
+    #[test]
+    fn enter_counts_an_unused_suggestion_before_the_text_is_cleared() {
+        const ENTER: (u32, u32) = (0x0D, 0x1C);
+        fields::set_safe_for_test(Some(true));
+        for (after, counted) in [("there", 1), ("", 0)] {
+            let mut st = settled();
+            type_en(&mut st, "recieve ");
+            let end = st.run.len();
+            two_choices(&mut st, end);
+            type_en(&mut st, after);
+            assert!(!st.on_key_with_mods(ENTER.0, ENTER.1, NO_MODS));
+            assert_eq!(st.ignored.len(), counted, "{after:?}");
+            assert!(st.run.is_empty());
+        }
+        fields::set_safe_for_test(Some(false));
+        let mut st = settled();
+        type_en(&mut st, "recieve ");
+        let end = st.run.len();
+        two_choices(&mut st, end);
+        type_en(&mut st, "there");
+        st.on_key_with_mods(ENTER.0, ENTER.1, NO_MODS);
+        fields::set_safe_for_test(None);
+        assert!(st.ignored.is_empty(), "never from a secure field");
+    }
+
+    #[test]
+    fn the_third_unused_suggestion_teaches_the_word_and_using_one_starts_over() {
+        userwords::clear_for_test();
+        let ignored = [Candidate { start: 0, end: 7, generation: 0, lang: Lang::En, word: "recieve".into() }];
+        assert!(!count_ignored(false, &ignored) && userwords::rejections_for_test() == 0, "learning is off");
+        assert!(!count_ignored(true, &ignored));
+        assert!(!count_ignored(true, &ignored));
+        let mut st = state();
+        type_en(&mut st, "recieve ");
+        let end = st.run.len();
+        two_choices(&mut st, end);
+        st.accept_spell(false);
+        assert_eq!(userwords::rejections_for_test(), 0);
+        assert!(!count_ignored(true, &ignored));
+        assert!(!count_ignored(true, &ignored));
+        assert!(count_ignored(true, &ignored));
+        assert!(userwords::contains(Lang::En, "recieve"));
+        userwords::clear_for_test();
+    }
+
+    #[test]
+    fn ctrl_stays_held_after_retyping() {
+        assert_eq!(ctrl_to_hold_again(&[VK_LCONTROL, VK_LSHIFT]), [VK_LCONTROL]);
+        assert!(ctrl_to_hold_again(&[VK_LCONTROL, VK_RMENU]).is_empty(), "AltGr");
+        assert!(ctrl_to_hold_again(&[]).is_empty());
     }
 
     // ------------------------------------------------------------ placement ---
