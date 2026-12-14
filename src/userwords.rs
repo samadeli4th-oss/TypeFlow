@@ -1,13 +1,13 @@
 //! The user's own valid words, per language.
 //!
 //! Words get here two ways: added by hand in the Custom words window
-//! (words.rs), or learned when the user rejects the same layout hint or
-//! auto-fix more than three times.
+//! (words.rs), or learned when the user undoes an automatic change to them, or
+//! ignores the suggestion to change them three times.
 //!
 //! File: `%APPDATA%\TypeFlow\words.txt`, one `language<TAB>word` per line, with
 //! a third `learned` column for learned words. Only accepted words are ever
-//! written. The rejection counts stay in memory, so text that was merely
-//! rejected a few times never reaches the disk.
+//! written. The rejection counts stay in memory, so text whose suggestion was
+//! ignored only once or twice never reaches the disk.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -17,8 +17,8 @@ use crate::detect::{self, Lang};
 use crate::files;
 use crate::mapping::{is_persian_char, normalize_fa};
 
-/// A word is learned on its 4th rejection ("more than 3 times").
-pub const LEARN_AFTER: u8 = 4;
+/// A word is learned the 3rd time the suggestion to change it goes unused.
+pub const LEARN_AFTER: u8 = 3;
 const MIN_LETTERS: usize = 2;
 /// Two-letter key combinations are too often a real word in the other language.
 const MIN_LEARNED_LETTERS: usize = 3;
@@ -187,24 +187,29 @@ impl UserWords {
         self.map_mut(lang).remove(&key).is_some()
     }
 
+    /// Makes the word valid at once. True if it wasn't yet.
+    fn learn(&mut self, lang: Lang, typed: &str) -> bool {
+        let Some((word, key)) = learnable(lang, typed) else { return false };
+        if self.map(lang).contains_key(&key) {
+            return false;
+        }
+        self.rejected.remove(&(lang, key.clone()));
+        self.map_mut(lang).insert(key, Entry { lang, word, learned: true });
+        true
+    }
+
     /// Counts one rejection. True when this one made the word valid.
     fn reject(&mut self, lang: Lang, typed: &str) -> bool {
-        let Some((word, key)) = learnable(lang, typed) else { return false };
+        let Some((_, key)) = learnable(lang, typed) else { return false };
         if self.map(lang).contains_key(&key) {
             return false;
         }
         if self.rejected.len() >= MAX_TRACKED {
             self.rejected.clear();
         }
-        let id = (lang, key);
-        let count = self.rejected.entry(id.clone()).or_insert(0);
+        let count = self.rejected.entry((lang, key)).or_insert(0);
         *count += 1;
-        if *count < LEARN_AFTER {
-            return false;
-        }
-        self.rejected.remove(&id);
-        self.map_mut(lang).insert(id.1, Entry { lang, word, learned: true });
-        true
+        *count >= LEARN_AFTER && self.learn(lang, typed)
     }
 
     /// The suggestion was right after all: start counting from zero.
@@ -256,6 +261,10 @@ pub fn add(lang: Lang, input: &str) -> Result<String, WordError> {
 
 pub fn remove(lang: Lang, word: &str) -> bool {
     WORDS.with(|w| w.borrow_mut().remove(lang, word))
+}
+
+pub fn learn(lang: Lang, typed: &str) -> bool {
+    WORDS.with(|w| w.borrow_mut().learn(lang, typed))
 }
 
 pub fn reject(lang: Lang, typed: &str) -> bool {
@@ -367,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn learned_on_the_fourth_rejection() {
+    fn learned_on_the_third_rejection() {
         let mut w = UserWords::default();
         for _ in 1..LEARN_AFTER {
             assert!(!w.reject(Lang::En, "marmonix"));
@@ -376,6 +385,20 @@ mod tests {
         assert!(w.reject(Lang::En, "marmonix"));
         assert!(w.en["marmonix"].learned);
         assert!(!w.reject(Lang::En, "marmonix"), "already known");
+        assert!(w.rejected.is_empty());
+    }
+
+    #[test]
+    fn an_undone_word_is_learned_at_once() {
+        let mut w = UserWords::default();
+        w.reject(Lang::En, "marmonix");
+        assert!(w.learn(Lang::En, "Marmonix,"));
+        assert!(w.en["marmonix"].learned && w.rejected.is_empty());
+        assert!(!w.learn(Lang::En, "marmonix"), "already known");
+        for typed in ["Hunter2", "p@ssword", "hUnTeR", "ab"] {
+            assert!(!w.learn(Lang::En, typed), "{typed}");
+        }
+        assert_eq!(w.en.len(), 1);
     }
 
     #[test]

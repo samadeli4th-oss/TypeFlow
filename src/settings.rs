@@ -401,7 +401,7 @@ pub struct Settings {
     pub autocorrect_auto: bool,
     /// Password and number fields.
     pub field_action: FieldAction,
-    /// Treat a word as valid once its hint or auto-fix was rejected 4 times.
+    /// Treat a word as valid when its auto-fix is undone, or its suggestion went unused 3 times.
     pub learn_words: bool,
     /// Keys or key combinations that accept a suggestion popup.
     pub accept_keys: Vec<AcceptKey>,
