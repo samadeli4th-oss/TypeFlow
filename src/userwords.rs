@@ -263,10 +263,6 @@ pub fn remove(lang: Lang, word: &str) -> bool {
     WORDS.with(|w| w.borrow_mut().remove(lang, word))
 }
 
-pub fn learn(lang: Lang, typed: &str) -> bool {
-    WORDS.with(|w| w.borrow_mut().learn(lang, typed))
-}
-
 pub fn reject(lang: Lang, typed: &str) -> bool {
     WORDS.with(|w| w.borrow_mut().reject(lang, typed))
 }
@@ -389,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn an_undone_word_is_learned_at_once() {
+    fn learning_a_word_adds_it_and_clears_its_count() {
         let mut w = UserWords::default();
         w.reject(Lang::En, "marmonix");
         assert!(w.learn(Lang::En, "Marmonix,"));
