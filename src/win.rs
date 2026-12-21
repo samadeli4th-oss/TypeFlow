@@ -234,6 +234,11 @@ struct State {
     /// Words whose suggestion went unused, for the window procedure to count.
     /// Only filled behind the secure-field gate.
     ignored: Vec<Candidate>,
+    /// Words put back by undoing an auto-fix. They count as one unused
+    /// suggestion only once the user types on past them unchanged, or sends
+    /// the text with Enter, so a Backspace meant for something else teaches
+    /// nothing. Only filled behind the secure-field gate.
+    undone: Vec<Candidate>,
 }
 
 /// What the window procedure must do once the state borrow is released.
@@ -590,6 +595,7 @@ impl State {
         self.spell_barrier = 0;
         self.spell_pending = None;
         self.auto_fix = None;
+        self.undone.clear();
         self.seq += 1;
         self.generation += 1;
         post(self.window, WM_APP_RESET, 0, 0);
@@ -600,6 +606,7 @@ impl State {
     fn drop_key(&mut self) {
         self.skip_word = true;
         self.ignored.clear();
+        self.undone.clear();
         if !self.run.is_empty() || self.bubble.is_some() || self.spell.is_some() || self.auto_fix.is_some() {
             self.forget_text();
         }
@@ -792,8 +799,12 @@ impl State {
         let Some(lang) = lang.filter(|_| is_typing_vk(vk)) else {
             if vk == VK_RETURN.0 as u32 {
                 // a message sent before the popup timed out: its text is about to be cleared
+                let mut any = self.settle_undone(false);
                 if let Some(c) = self.rejected_hint(true).or_else(|| self.rejected_spell(true)) {
                     self.ignored.push(c);
+                    any = true;
+                }
+                if any {
                     post(self.window, WM_APP_IGNORED, 0, 0);
                 }
             }
@@ -827,6 +838,10 @@ impl State {
             self.run.push(k);
             sep
         };
+        // the first letter after an undo settles whether its words were kept
+        if !is_sep && !self.undone.is_empty() && self.settle_undone(true) {
+            post(self.window, WM_APP_IGNORED, 0, 0);
+        }
         if self.run.len() > 400 {
             self.run.drain(..200);
             self.spell_barrier = self.spell_barrier.saturating_sub(200);
@@ -1033,41 +1048,65 @@ impl State {
         })
     }
 
-    /// The hotkey or a click on the hint. Also returns the words the user just
-    /// kept by undoing their auto-fix.
-    fn on_hotkey(&mut self) -> (Action, Vec<Candidate>) {
+    /// The hotkey or a click on the hint.
+    fn on_hotkey(&mut self) -> Action {
         if let Some(b) = &self.bubble {
             let (start, target) = (b.start, b.target);
             if let Some(c) = &b.candidate {
                 userwords::accepted(c.lang, &c.word);
             }
-            return (self.convert_from(start, target, false), Vec::new());
+            return self.convert_from(start, target, false);
         }
-        if let Some(undone) = self.undo_auto_fix() {
-            return undone;
+        if let Some(action) = self.undo_auto_fix() {
+            return action;
         }
         let (start, end) = last_word_span(&self.run, true);
         if start == end {
-            return (Action::None, Vec::new());
+            return Action::None;
         }
         let target = self.run[start].lang.other();
-        (self.convert_from(with_leading_punct(&self.run, start), target, false), Vec::new())
+        self.convert_from(with_leading_punct(&self.run, start), target, false)
     }
 
-    /// Puts back what was typed before the last auto-fix, and returns the
-    /// words it had changed. `None` if there is no auto-fix left to undo.
-    fn undo_auto_fix(&mut self) -> Option<(Action, Vec<Candidate>)> {
+    /// Puts back what was typed before the last auto-fix. `None` if there is
+    /// no auto-fix left to undo. The words it had changed wait in
+    /// `State::undone` to see whether the user keeps them.
+    fn undo_auto_fix(&mut self) -> Option<Action> {
         let fix = self.fresh_auto_fix()?;
         if let Some(undo) = &fix.spelling {
-            let action = self.replace_word(fix.start, undo.end, fix.typed, &undo.word, false);
-            return Some((action.unwrap_or(Action::None), fix.candidates));
+            let Some(action) = self.replace_word(fix.start, undo.end, fix.typed, &undo.word, false) else {
+                return Some(Action::None);
+            };
+            // the word is back at `start`, at its own length, in a new generation
+            let end = fix.start + undo.word.chars().count();
+            self.undone = vec![Candidate {
+                start: fix.start,
+                end,
+                generation: self.generation,
+                lang: fix.typed,
+                word: undo.word.clone(),
+            }];
+            return Some(action);
         }
         self.last_fix = None;
         let action = self.convert_from(fix.start, fix.typed, false);
         for k in &mut self.run[fix.start..] {
             k.kept = true;
         }
-        Some((action, fix.candidates))
+        // converted in place: the words are where they were, as typed
+        self.undone = fix.candidates;
+        Some(action)
+    }
+
+    /// Moves the words put back by an undo to `State::ignored` if they were
+    /// left as typed, and forgets them either way: the first word typed after
+    /// them, or Enter, settles it. True if any were moved.
+    fn settle_undone(&mut self, typed_on: bool) -> bool {
+        let undone = std::mem::take(&mut self.undone);
+        let kept: Vec<Candidate> = undone.into_iter().filter(|c| self.was_left_as_typed(c, typed_on)).collect();
+        let any = !kept.is_empty();
+        self.ignored.extend(kept);
+        any
     }
 
     /// The last auto-fix, if nothing has been typed since and it's recent.
@@ -1384,17 +1423,6 @@ fn learn_ignored(learning: bool) {
 /// True if one of them has now been ignored often enough to be learned.
 fn count_ignored(learning: bool, ignored: &[Candidate]) -> bool {
     learning && ignored.iter().filter(|c| userwords::reject(c.lang, &c.word)).count() > 0
-}
-
-/// Undoing an auto-fix says its words are right: they are learned at once.
-fn learn_undone(undone: &[Candidate]) {
-    if learn_undone_if(tray::get(&tray::LEARN_WORDS), undone) {
-        save_learned();
-    }
-}
-
-fn learn_undone_if(learning: bool, undone: &[Candidate]) -> bool {
-    learning && fields::is_safe() && undone.iter().filter(|c| userwords::learn(c.lang, &c.word)).count() > 0
 }
 
 fn save_learned() {
@@ -1935,6 +1963,7 @@ fn confirmed_target(typed_in: Option<(HWND, isize)>, hwnd: HWND, control: isize)
 fn wipe_text(window: HWND) {
     with_state(|s| {
         s.ignored.clear();
+        s.undone.clear();
         if !s.run.is_empty() || s.auto_fix.is_some() {
             s.forget_text();
         }
@@ -2241,15 +2270,14 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             perform(window, action);
         }
         WM_APP_HOTKEY | WM_LBUTTONDOWN => {
-            if let Some((action, undone)) = with_state(|s| s.on_hotkey()) {
+            if let Some(action) = with_state(|s| s.on_hotkey()) {
                 perform(window, action);
-                learn_undone(&undone);
             }
         }
         WM_APP_UNDO => {
-            if let Some((action, undone)) = with_state(|s| s.undo_auto_fix()).flatten() {
+            // if focus moved meanwhile, `perform` wipes the text and the undone words with it
+            if let Some(action) = with_state(|s| s.undo_auto_fix()).flatten() {
                 perform(window, action);
-                learn_undone(&undone);
             }
         }
         WM_APP_IGNORED => learn_ignored(tray::get(&tray::LEARN_WORDS)),
@@ -2355,6 +2383,7 @@ pub fn run() -> Result<()> {
                 spell_barrier: 0,
                 auto_fix: None,
                 ignored: Vec::new(),
+                undone: Vec::new(),
         });
 
         let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -2415,6 +2444,7 @@ mod tests {
             spell_barrier: 0,
             auto_fix: None,
             ignored: Vec::new(),
+            undone: Vec::new(),
         }
     }
 
@@ -2853,14 +2883,17 @@ mod tests {
         fields::set_safe_for_test(None);
         assert_eq!(st.text_of(0, st.run.len()), "I receive, ");
         match st.on_hotkey() {
-            (Action::Replace { backspaces, text, auto }, undone) => {
+            Action::Replace { backspaces, text, auto } => {
                 assert_eq!((backspaces, text.as_str(), auto), (9, "recieve, ", false));
-                assert_eq!(words_of(&undone), ["recieve"]);
             }
             _ => panic!("expected the typed word back"),
         }
         assert_eq!(st.text_of(0, st.run.len()), "I recieve, ");
         assert!(st.auto_fix.is_none());
+        // waits where the typed word now is, to see whether it's kept
+        let c = &st.undone[0];
+        assert_eq!((c.start, c.end, c.generation), (2, 9, st.generation));
+        assert_eq!(st.text_of(c.start, c.end), "recieve");
     }
 
     #[test]
@@ -3127,15 +3160,15 @@ mod tests {
     }
 
     #[test]
-    fn the_hotkey_undoes_an_auto_fix_and_rejects_the_word() {
+    fn the_hotkey_undoes_an_auto_fix_and_waits_to_see_the_word_kept() {
         let mut st = state();
         auto_fixed(&mut st);
-        let (action, undone) = st.on_hotkey();
-        match action {
+        match st.on_hotkey() {
             Action::Convert { backspaces, text, .. } => assert_eq!((backspaces, text.as_str()), (5, "sghl ")),
             _ => panic!("expected the original text back"),
         }
-        assert_eq!(words_of(&undone), ["sghl"]);
+        assert_eq!(words_of(&st.undone), ["sghl"]);
+        assert!(st.ignored.is_empty(), "not counted yet");
         assert!(st.run.iter().all(|k| k.kept && k.lang == Lang::En));
     }
 
@@ -3144,8 +3177,8 @@ mod tests {
         let mut st = state();
         auto_fixed(&mut st);
         st.seq += 1;
-        let (_, undone) = st.on_hotkey();
-        assert!(undone.is_empty());
+        st.on_hotkey();
+        assert!(st.undone.is_empty());
     }
 
     #[test]
@@ -3174,9 +3207,9 @@ mod tests {
             auto_fixed(&mut st);
             assert!(st.on_key_with_mods(vk, scan, mods), "swallowed");
             assert_eq!(st.text_of(0, st.run.len()), "سلام ", "the window procedure retypes it");
-            let (action, undone) = st.undo_auto_fix().expect("undoable");
+            let action = st.undo_auto_fix().expect("undoable");
             assert!(matches!(action, Action::Convert { backspaces: 5, ref text, auto: false, .. } if text == "sghl "));
-            assert_eq!(words_of(&undone), ["sghl"]);
+            assert_eq!(words_of(&st.undone), ["sghl"]);
             assert_eq!(st.text_of(0, st.run.len()), "sghl ");
             // holding the key does nothing more, pressing it again is an ordinary key
             assert!(st.on_key_with_mods(vk, scan, mods));
@@ -3195,10 +3228,10 @@ mod tests {
         let target = typo_target(&mut st, "recieve ");
         st.spell_result(target, one("receive", 0.99), true);
         assert!(st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS));
-        let (action, undone) = st.undo_auto_fix().expect("undoable");
+        let action = st.undo_auto_fix().expect("undoable");
         fields::set_safe_for_test(None);
         assert!(matches!(action, Action::Replace { backspaces: 8, ref text, auto: false } if text == "recieve "));
-        assert_eq!(words_of(&undone), ["recieve"]);
+        assert_eq!(words_of(&st.undone), ["recieve"]);
     }
 
     #[test]
@@ -3229,25 +3262,94 @@ mod tests {
             let mut st = settled();
             auto_fixed(&mut st);
             st.ignored.push(Candidate { start: 0, end: 4, generation: 0, lang: Lang::En, word: "sghl".into() });
+            st.undone.push(Candidate { start: 0, end: 4, generation: 0, lang: Lang::En, word: "sghl".into() });
             assert!(!st.on_key_with_mods(vk, 0, mods), "passed on");
             assert!(st.run.is_empty() && st.auto_fix.is_none() && st.ignored.is_empty() && st.swallowed_vks.is_empty());
+            assert!(st.undone.is_empty());
+        }
+        fields::set_safe_for_test(None);
+    }
+
+    const ENTER: (u32, u32) = (0x0D, 0x1C);
+
+    /// An auto-fix undone with Backspace, as the window procedure would.
+    fn undone_with_backspace(st: &mut State) {
+        auto_fixed(st);
+        assert!(st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS));
+        assert!(st.on_key_up(BACKSPACE.0));
+        st.undo_auto_fix().expect("undoable");
+        assert_eq!(st.text_of(0, st.run.len()), "sghl ");
+    }
+
+    #[test]
+    fn an_undone_word_counts_once_typing_goes_on_past_it_unchanged() {
+        userwords::clear_for_test();
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        undone_with_backspace(&mut st);
+        assert!(st.ignored.is_empty(), "not at once");
+        press(&mut st, KEY_A);
+        fields::set_safe_for_test(None);
+        assert_eq!(words_of(&st.ignored), ["sghl"]);
+        assert!(st.undone.is_empty());
+        // one of the three: not a custom word yet
+        assert!(!count_ignored(true, &st.ignored));
+        assert!(!userwords::contains(Lang::En, "sghl"));
+        userwords::clear_for_test();
+    }
+
+    #[test]
+    fn a_backspace_that_goes_on_to_edit_the_word_teaches_nothing() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = settled();
+        undone_with_backspace(&mut st);
+        // the user meant to fix the word: the space and its last letter go
+        st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS);
+        st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS);
+        press(&mut st, KEY_A);
+        press(&mut st, KEY_SPACE);
+        press(&mut st, KEY_A);
+        fields::set_safe_for_test(None);
+        assert!(st.ignored.is_empty() && st.undone.is_empty());
+    }
+
+    #[test]
+    fn enter_counts_an_undone_word_only_if_it_was_left_as_typed() {
+        fields::set_safe_for_test(Some(true));
+        for (edited, counted) in [(false, 1), (true, 0)] {
+            let mut st = settled();
+            undone_with_backspace(&mut st);
+            if edited {
+                st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS);
+                st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS);
+            }
+            assert!(!st.on_key_with_mods(ENTER.0, ENTER.1, NO_MODS));
+            assert_eq!(st.ignored.len(), counted, "edited: {edited}");
+            assert!(st.run.is_empty() && st.undone.is_empty());
         }
         fields::set_safe_for_test(None);
     }
 
     #[test]
-    fn undoing_learns_the_word_at_once_but_never_from_a_secure_field() {
-        userwords::clear_for_test();
-        let undone = [Candidate { start: 0, end: 4, generation: 0, lang: Lang::En, word: "sghl".into() }];
-        fields::set_safe_for_test(Some(false));
-        assert!(!learn_undone_if(true, &undone));
-        fields::set_safe_for_test(Some(true));
-        assert!(!learn_undone_if(false, &undone), "learning is off");
-        assert!(!userwords::contains(Lang::En, "sghl"));
-        assert!(learn_undone_if(true, &undone));
-        fields::set_safe_for_test(None);
-        assert!(userwords::contains(Lang::En, "sghl"));
-        userwords::clear_for_test();
+    fn an_undone_word_is_never_counted_from_a_secure_field() {
+        for key in [KEY_A, ENTER] {
+            fields::set_safe_for_test(Some(true));
+            let mut st = settled();
+            undone_with_backspace(&mut st);
+            fields::set_safe_for_test(Some(false));
+            st.on_key_with_mods(key.0, key.1, NO_MODS);
+            fields::set_safe_for_test(None);
+            assert!(st.ignored.is_empty() && st.undone.is_empty() && st.run.is_empty());
+        }
+    }
+
+    #[test]
+    fn anything_that_drops_the_text_drops_the_undone_words() {
+        let mut st = state();
+        auto_fixed(&mut st);
+        st.undo_auto_fix().expect("undoable");
+        st.on_click(POINT { x: 500, y: 20 });
+        assert!(st.undone.is_empty());
     }
 
     #[test]
@@ -3280,7 +3382,6 @@ mod tests {
 
     #[test]
     fn enter_counts_an_unused_suggestion_before_the_text_is_cleared() {
-        const ENTER: (u32, u32) = (0x0D, 0x1C);
         fields::set_safe_for_test(Some(true));
         for (after, counted) in [("there", 1), ("", 0)] {
             let mut st = settled();

@@ -129,7 +129,7 @@ already typed past. To undo a correction, press <kbd>Ctrl</kbd>+<kbd>Z</kbd> or
 <kbd>Backspace</kbd> right after it, within 20 seconds and before typing anything else
 (<kbd>Pause</kbd> and a <kbd>Right Ctrl</kbd> tap work too). This puts back exactly what you typed,
 and works the same for **Auto-fix when sure**, where it also switches the keyboard layout back. With
-**Learn new words** on, the word is also added to your Custom words, so it isn't changed again.
+**Learn new words** on, undoing counts toward adding the word to your Custom words (see below).
 
 | Action | What it does |
 |---|---|
@@ -154,11 +154,12 @@ Turn on **Learn new words** (off by default) to add words automatically:
 
 | What you do | When the word is added |
 |---|---|
-| Undo an auto-fix or auto-correct (<kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Backspace</kbd>, <kbd>Pause</kbd> or a <kbd>Right Ctrl</kbd> tap right after it) | Right away. If a whole phrase was changed, its words are added, except everyday ones |
+| Undo an auto-fix or auto-correct (<kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Backspace</kbd>, <kbd>Pause</kbd> or a <kbd>Right Ctrl</kbd> tap right after it), then leave the word as it was and type on or press <kbd>Enter</kbd> | The 3rd time. If a whole phrase was changed, each of its words counts, except everyday ones |
 | Press <kbd>Esc</kbd> on a hint or suggestion list | The 3rd time |
 | Ignore a hint or suggestion list: you type on after the word until it disappears, or press <kbd>Enter</kbd> | The 3rd time |
 
-Using a suggestion for a word restarts its count. A hint that covers several words isn't counted. Learning only looks at single plain words of at
+An undo only counts once you go on past the word unchanged, so a <kbd>Backspace</kbd> pressed to edit the word
+teaches nothing. Using a suggestion for a word restarts its count. A hint that covers several words isn't counted. Learning only looks at single plain words of at
 least 3 letters. It skips anything with digits, symbols or mixed case, and everything typed in a
 terminal, so a password in a field Windows doesn't report as one isn't picked up. Counts are kept in
 memory and start over when TypeFlow restarts.
@@ -201,7 +202,7 @@ settings, and <kbd>Space</kbd> or <kbd>Enter</kbd> changes one.
 | Open TypeFlow | | Open the TypeFlow window |
 | Hints on | On | Show the hint when a wrong layout is detected |
 | Auto-fix when sure | Off | Convert without asking when TypeFlow is confident |
-| Learn new words | Off | Treat a word as valid after you undo its auto-fix once, or leave its suggestion unused 3 times |
+| Learn new words | Off | Treat a word as valid after you undo its auto-fix, or leave its suggestion unused, 3 times |
 | Add word… | | Open the Custom words window |
 | Sounds… | | Choose no sound, default, or a custom `.wav` file per category |
 | Start with Windows | On | Launch TypeFlow when you sign in |
@@ -276,11 +277,11 @@ replaces the old Start with Windows entries. You can delete the old exe.
 Keys are kept **only in memory**: at most the last 400 keys typed in the current text box, so a
 hint can cover a whole phrase and a correction can retype what came after it. They are cleared on a
 click, a window switch, <kbd>Enter</kbd>, <kbd>Tab</kbd>, an arrow key or a shortcut, and as soon
-as focus may have left the text box. If you turn on **Learn new words**, each word whose suggestion you don't use is also
-kept in memory with its count until it's learned or TypeFlow restarts (at most 500 words; turning
+as focus may have left the text box. If you turn on **Learn new words**, each word whose suggestion you don't use, or whose automatic
+change you undo and keep, is also kept in memory with its count until it's learned or TypeFlow restarts (at most 500 words; turning
 learning off clears them). Nothing you type is sent anywhere. The only typed text written to disk is
 your Custom words list: words you add, and, if you turn on **Learn new words**, words whose
-automatic change you undid or whose suggestion you left unused 3 times. You can see and remove all of them in the Custom words window. When you uninstall
+automatic change you undid and kept, or whose suggestion you left unused, 3 times in all. You can see and remove all of them in the Custom words window. When you uninstall
 TypeFlow, it asks whether to delete this list and your settings in `%APPDATA%\TypeFlow\` too.
 TypeFlow has no network code at all. Auto-correct runs on your PC, using TypeFlow's word lists and
 the Windows spelling service. Windows passes each word it is asked about to the spellchecker

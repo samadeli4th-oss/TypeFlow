@@ -68,7 +68,7 @@ static ROWS: [Row; 18] = [
     Row::Section("Layout switching"),
     switch(tray::CMD_ENABLED, &tray::ENABLED, "Layout hints", "Show a hint for the wrong layout", false),
     switch(tray::CMD_AUTO_FIX, &tray::AUTO_FIX, "Auto-fix when sure", "Convert without asking", false),
-    switch(tray::CMD_LEARN, &tray::LEARN_WORDS, "Learn new words", "Keep words you undo, or ignore 3 times", false),
+    switch(tray::CMD_LEARN, &tray::LEARN_WORDS, "Learn new words", "Keep words you undo or ignore 3 times", false),
     Row::Words,
     Row::Section("Typo"),
     switch(tray::CMD_AUTOCORRECT_EN, &tray::AUTOCORRECT_EN, "English", "Suggest fixes for typos", false),
