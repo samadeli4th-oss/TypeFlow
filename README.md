@@ -159,7 +159,7 @@ Turn on **Learn new words** (off by default) to add words automatically:
 | Ignore a hint or suggestion list: you type on after the word until it disappears, or press <kbd>Enter</kbd> | The 3rd time |
 
 An undo only counts once you go on past the word unchanged, so a <kbd>Backspace</kbd> pressed to edit the word
-teaches nothing. Using a suggestion for a word restarts its count. A hint that covers several words isn't counted. Learning only looks at single plain words of at
+teaches nothing. Deleting any of the word, or all of it, means it doesn't count, even if you type it again. Using a suggestion for a word restarts its count. A hint that covers several words isn't counted. Learning only looks at single plain words of at
 least 3 letters. It skips anything with digits, symbols or mixed case, and everything typed in a
 terminal, so a password in a field Windows doesn't report as one isn't picked up. Counts are kept in
 memory and start over when TypeFlow restarts.

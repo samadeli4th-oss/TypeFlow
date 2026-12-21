@@ -237,7 +237,8 @@ struct State {
     /// Words put back by undoing an auto-fix. They count as one unused
     /// suggestion only once the user types on past them unchanged, or sends
     /// the text with Enter, so a Backspace meant for something else teaches
-    /// nothing. Only filled behind the secure-field gate.
+    /// nothing. A Backspace that deletes any of a word drops it, even if the
+    /// same letters are typed again. Only filled behind the secure-field gate.
     undone: Vec<Candidate>,
 }
 
@@ -774,6 +775,9 @@ impl State {
         match vk {
             VK_BACK_CODE => {
                 self.run.pop();
+                // deleting any of an undone word, even to type it again, means it wasn't kept
+                let len = self.run.len();
+                self.undone.retain(|c| c.end <= len);
                 self.spell_barrier = self.spell_barrier.min(self.run.len());
                 self.seq += 1;
                 return false;
@@ -3311,6 +3315,30 @@ mod tests {
         press(&mut st, KEY_A);
         fields::set_safe_for_test(None);
         assert!(st.ignored.is_empty() && st.undone.is_empty());
+    }
+
+    #[test]
+    fn deleting_an_undone_word_drops_it_even_if_typed_again() {
+        fields::set_safe_for_test(Some(true));
+        // its last letter, or all of it, then the same letters again
+        for deleted in [2, 5] {
+            let mut st = settled();
+            undone_with_backspace(&mut st);
+            for _ in 0..deleted {
+                st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS);
+            }
+            assert!(st.undone.is_empty(), "deleted {deleted}");
+            type_en(&mut st, &"sghl "[5 - deleted..]);
+            assert_eq!(st.text_of(0, st.run.len()), "sghl ");
+            assert!(!st.on_key_with_mods(ENTER.0, ENTER.1, NO_MODS));
+            assert!(st.ignored.is_empty(), "deleted {deleted}");
+        }
+        // only the space after it: the word itself is untouched
+        let mut st = settled();
+        undone_with_backspace(&mut st);
+        st.on_key_with_mods(BACKSPACE.0, BACKSPACE.1, NO_MODS);
+        assert_eq!(words_of(&st.undone), ["sghl"]);
+        fields::set_safe_for_test(None);
     }
 
     #[test]
