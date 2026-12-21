@@ -5,7 +5,7 @@
 ; (Program Files, asks for admin rights).
 ;
 ; Build it with tools\build-installer.ps1, or by hand:
-;   ISCC.exe /DAppVersion=0.2.5 /DAppExe=..\target\release\typeflow.exe installer\TypeFlow.iss
+;   ISCC.exe /DAppVersion=0.2.6 /DAppExe=..\target\release\typeflow.exe installer\TypeFlow.iss
 ;
 ; Command line:
 ;   TypeFlow-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES   install with no questions (just me,
