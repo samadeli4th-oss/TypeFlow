@@ -411,6 +411,7 @@ fn send_unicode(text: &str, backspaces: usize) -> bool {
             ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
         },
     };
+    let modifier = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| key(vk, 0, flags | extended_flag(vk));
     let mut inputs = Vec::new();
     let held_mods: Vec<VIRTUAL_KEY> = [
         VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
@@ -424,7 +425,7 @@ fn send_unicode(text: &str, backspaces: usize) -> bool {
         inputs.push(key(VIRTUAL_KEY(0xE8), 0, KEYEVENTF_KEYUP));
     }
     for &vk in &held_mods {
-        inputs.push(key(vk, 0, KEYEVENTF_KEYUP));
+        inputs.push(modifier(vk, KEYEVENTF_KEYUP));
     }
     for _ in 0..backspaces {
         inputs.push(key(VK_BACK, 0, KEYBD_EVENT_FLAGS(0)));
@@ -435,19 +436,42 @@ fn send_unicode(text: &str, backspaces: usize) -> bool {
         inputs.push(key(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
     }
     // Ctrl is still held after Ctrl+Z: without this, pressing Z again would type a "z"
-    for vk in ctrl_to_hold_again(&held_mods) {
-        inputs.push(key(vk, 0, KEYBD_EVENT_FLAGS(0)));
+    let hold_again = ctrl_to_hold_again(&held_mods, hook_held_modifier());
+    if let Some(vk) = hold_again {
+        inputs.push(modifier(vk, KEYBD_EVENT_FLAGS(0)));
     }
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    // Let go while this was being sent: the press above may have come after the
+    // real release, and would leave Ctrl stuck down.
+    if let Some(vk) = hold_again.filter(|&vk| hook_held_modifier() != Some(vk)) {
+        unsafe { SendInput(&[modifier(vk, KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32) };
+    }
     sent as usize == inputs.len()
 }
 
-/// Not with Alt: AltGr shows up as Ctrl+Alt, and is released as a whole.
-fn ctrl_to_hold_again(held: &[VIRTUAL_KEY]) -> Vec<VIRTUAL_KEY> {
-    if held.iter().any(|&vk| vk == VK_LMENU || vk == VK_RMENU) {
-        return Vec::new();
+/// Without this flag, Windows can take a right-hand modifier for the left one.
+fn extended_flag(vk: VIRTUAL_KEY) -> KEYBD_EVENT_FLAGS {
+    if matches!(vk, VK_RCONTROL | VK_RMENU | VK_LWIN | VK_RWIN) {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS(0)
     }
-    held.iter().copied().filter(|&vk| vk == VK_LCONTROL || vk == VK_RCONTROL).collect()
+}
+
+/// The modifier the hook last saw go down and not yet come up.
+fn hook_held_modifier() -> Option<VIRTUAL_KEY> {
+    with_state(|s| s.tap_down).flatten().map(|vk| VIRTUAL_KEY(vk as u16))
+}
+
+/// The Ctrl key to press again after retyping. `held` alone isn't enough: a tap
+/// of Ctrl is acted on from its key-up hook, before Windows counts it as
+/// released, so the hook must also still have it as down (`hook_held`).
+/// Not with Alt: AltGr shows up as Ctrl+Alt, and is released as a whole.
+fn ctrl_to_hold_again(held: &[VIRTUAL_KEY], hook_held: Option<VIRTUAL_KEY>) -> Option<VIRTUAL_KEY> {
+    if held.iter().any(|&vk| vk == VK_LMENU || vk == VK_RMENU) {
+        return None;
+    }
+    hook_held.filter(|vk| (*vk == VK_LCONTROL || *vk == VK_RCONTROL) && held.contains(vk))
 }
 
 /// Retyping was blocked: what's in the field is no longer known, and the
@@ -3454,9 +3478,30 @@ mod tests {
 
     #[test]
     fn ctrl_stays_held_after_retyping() {
-        assert_eq!(ctrl_to_hold_again(&[VK_LCONTROL, VK_LSHIFT]), [VK_LCONTROL]);
-        assert!(ctrl_to_hold_again(&[VK_LCONTROL, VK_RMENU]).is_empty(), "AltGr");
-        assert!(ctrl_to_hold_again(&[]).is_empty());
+        let ctrl = Some(VK_LCONTROL);
+        assert_eq!(ctrl_to_hold_again(&[VK_LCONTROL, VK_LSHIFT], ctrl), ctrl);
+        assert_eq!(ctrl_to_hold_again(&[VK_LCONTROL, VK_RMENU], ctrl), None, "AltGr");
+        assert_eq!(ctrl_to_hold_again(&[], ctrl), None);
+        assert_eq!(ctrl_to_hold_again(&[VK_LSHIFT], Some(VK_LSHIFT)), None);
+    }
+
+    #[test]
+    fn a_tapped_ctrl_is_not_pressed_again_after_retyping() {
+        fields::set_safe_for_test(Some(true));
+        let mut st = state();
+        let held = |st: &State| st.tap_down.map(|vk| VIRTUAL_KEY(vk as u16));
+        st.on_key_with_mods(VK_RCTRL_CODE, 0x1D, Modifiers { ctrl: true, ..NO_MODS });
+        assert_eq!(ctrl_to_hold_again(&[VK_RCONTROL], held(&st)), Some(VK_RCONTROL), "really held");
+        // Windows still reports it as down while its key-up is in the hook
+        st.on_key_up(VK_RCTRL_CODE);
+        assert_eq!(ctrl_to_hold_again(&[VK_RCONTROL], held(&st)), None);
+        fields::set_safe_for_test(None);
+    }
+
+    #[test]
+    fn right_hand_modifiers_are_sent_as_extended_keys() {
+        assert_eq!(extended_flag(VK_RCONTROL), KEYEVENTF_EXTENDEDKEY);
+        assert_eq!(extended_flag(VK_LCONTROL), KEYBD_EVENT_FLAGS(0));
     }
 
     // ------------------------------------------------------------ placement ---
