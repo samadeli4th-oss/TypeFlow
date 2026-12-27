@@ -228,6 +228,22 @@ pub fn is_common(lang: Lang, word: &str) -> bool {
 
 // ----------------------------------------------------------------- decision ---
 
+/// How common a Persian word must be to get a hint when its keys read as one
+/// English letter plus punctuation (`d;` -> یک, `;i` -> که).
+const LETTER_AND_PUNCT_ZIPF: f64 = 5.5;
+
+/// One English letter plus keys that are punctuation in English but letters in
+/// Persian. The letter alone says little about English, so its own frequency
+/// is ignored. Left out because they are normal English or code: a letter
+/// followed by a comma (`i,`) and anything with a backslash (`\s`).
+fn is_letter_and_punct(en_str: &str) -> bool {
+    let letters = en_str.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    letters == 1
+        && en_str.chars().count() >= 2
+        && en_str.chars().all(|c| c.is_ascii_alphabetic() || ";',[]".contains(c))
+        && !en_str.ends_with(',')
+}
+
 /// * `en_str`  - the keys as they read in the English layout
 /// * `fa_str`  - the same keys as they read in the Persian layout
 /// * `typed`   - the layout that was actually active
@@ -244,6 +260,15 @@ pub fn decide(en_str: &str, fa_str: &str, typed: Lang, context: Option<Lang>) ->
     }
     if typed == Lang::Fa && e.is_empty() {
         return None; // the keys don't make an English word
+    }
+    if typed == Lang::En && is_letter_and_punct(en_str) {
+        // only ever a hint: `d;` can also be real English or code
+        let common = f_len >= 2 && known_zipf(fa_lex, Lang::Fa, &f) >= LETTER_AND_PUNCT_ZIPF;
+        return common.then(|| Verdict {
+            confidence: Confidence::Unsure,
+            replacement: normalize_fa(fa_str),
+            target: Lang::Fa,
+        });
     }
     if f_len < 2 || (!e.is_empty() && e.len() < 2) || en_str.chars().any(|c| c.is_numeric()) {
         return None;
@@ -404,6 +429,29 @@ mod tests {
         for (typed, want) in [("sghl", "سلام"), ("o,fd", "خوبی"), ("lvsd", "مرسی"), ("llk,k", "ممنون"), ("ldo,hl", "میخوام")] {
             let v = typed_en(typed, None).unwrap_or_else(|| panic!("no verdict for {typed}"));
             assert_eq!((v.confidence, v.replacement.as_str(), v.target), (Confidence::Sure, want, Lang::Fa), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_letter_and_punctuation_gets_a_hint_for_a_common_persian_word() {
+        for (typed, want) in [("d;", "یک"), (";i", "که"), (";l", "کم"), (";l;", "کمک"), ("]d", "چی")] {
+            // a hint even right after a fix, never retyped without asking
+            for ctx in [None, Some(Lang::Fa)] {
+                let v = typed_en(typed, ctx).unwrap_or_else(|| panic!("no verdict for {typed}"));
+                assert_eq!((v.confidence, v.replacement.as_str(), v.target), (Confidence::Unsure, want, Lang::Fa), "{typed}");
+            }
+        }
+        assert_eq!(typing("hello d;", Lang::En)[1].map(|p| (p.first, p.confidence)), Some((1, Confidence::Unsure)));
+    }
+
+    #[test]
+    fn a_letter_and_ordinary_punctuation_is_left_alone() {
+        for w in ["i,", "a,", "v,", "n,", "a;", "i;", "s'", "'a", "i'", "\\s", "\\d", "d", ";", "d.", "(d)"] {
+            assert_eq!(typed_en(w, None), None, "{w}");
+        }
+        // typed on the Persian layout, these are already right
+        for w in ["یک", "که"] {
+            assert_eq!(typed_fa(w, None), None, "{w}");
         }
     }
 
